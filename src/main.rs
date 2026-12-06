@@ -3,6 +3,7 @@ mod history;
 mod monitor;
 mod optimize;
 mod settings;
+mod update;
 
 use gpui::{
     Animation, AnimationExt, AnyElement, App, Application, AssetSource, Bounds, Context, Div, ElementId, FocusHandle,
@@ -13,6 +14,7 @@ use gpui::{
 };
 use monitor::{Diagnosis, Monitor, Proc, Sample, WINDOW, bytes};
 use settings::Settings;
+use update::Update;
 use std::{borrow::Cow, cmp::Reverse, collections::{HashMap, VecDeque}, sync::{Arc, atomic::{AtomicBool, AtomicU32, Ordering::Relaxed}}, time::{Duration, Instant}};
 use sysinfo::Pid;
 
@@ -253,6 +255,7 @@ struct Rofiant {
     /// Oldest first.
     events: Vec<history::Event>,
     spotter: history::Spotter,
+    update: Update,
 }
 
 impl Rofiant {
@@ -320,6 +323,7 @@ impl Rofiant {
             notice: None,
             events: history::load(),
             spotter: history::Spotter::new(),
+            update: Update::NotChecked,
             motion: Motion {
                 page: (if settings.start_on_processes { Page::Processes } else { Page::Overview }, None),
                 sidebar: (settings.sidebar_open, None),
@@ -1545,8 +1549,9 @@ impl Rofiant {
                     toggle("confirm-end", s.confirm_end, |s, v| s.confirm_end = v),
                 ),
             ]))
-            .child(section("Start over"))
+            .child(section("Rofiant"))
             .child(group(vec![
+                self.update_row(cx),
                 row(
                     "Reset all settings",
                     "Go back to how everything started",
@@ -1555,6 +1560,45 @@ impl Rofiant {
                 ),
             ]))
             .into_any_element()
+    }
+
+    fn check_for_updates(&mut self, cx: &mut Context<Self>) {
+        self.update = Update::Checking;
+        cx.spawn(async move |this, cx| {
+            let found = cx.background_spawn(async { update::check() }).await;
+            let _ = this.update(cx, |t, cx| {
+                t.update = found;
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn update_row(&self, cx: &mut Context<Self>) -> Div {
+        let detail = match &self.update {
+            Update::NotChecked => "See if there's a newer version of Rofiant",
+            Update::Checking => "Asking GitHub",
+            Update::Latest => "You have the latest version",
+            Update::Available => "There's a newer version. Copy the command, then paste it in a terminal.",
+            Update::Failed(why) => why,
+        };
+        let control = match &self.update {
+            Update::Checking => spinner("updating", MUTED, self.settings.animations),
+            Update::Available => self
+                .button("copy-update", "Copy update command", Kind::Primary)
+                .on_click(cx.listener(|t, _, _, cx| {
+                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(update::command()));
+                    t.notice = Some("Copied. Close Rofiant, then paste it in a terminal.".into());
+                    cx.notify();
+                }))
+                .into_any_element(),
+            _ => self
+                .button("check-updates", "Check for updates", Kind::Outline)
+                .on_click(cx.listener(|t, _, _, cx| t.check_for_updates(cx)))
+                .into_any_element(),
+        };
+        row("Updates", detail.to_string(), control)
     }
 
     fn about_page(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -1616,6 +1660,7 @@ impl Rofiant {
                     .child(link("github", "View on GitHub", Kind::Primary, ""))
                     .child(link("report", "Report a problem", Kind::Outline, "/issues/new")),
             )
+            .child(rows(vec![self.update_row(cx)]))
             .child(section("Good to know"))
             .child(rows(vec![
                 row("Private", "Everything stays on your PC. No accounts, ads or tracking.", div()),
@@ -2297,6 +2342,19 @@ mod tests {
         click(cx, "confirm");
         assert!(history::load().is_empty());
 
+        click(cx, "About");
+        // Set by hand: tests shouldn't depend on the internet.
+        for page in ["About", "Settings"] {
+            click(cx, page);
+            app.update(cx, |t, cx| {
+                t.update = Update::Available;
+                cx.notify();
+            });
+            click(cx, "copy-update");
+            let copied = cx.read_from_clipboard().and_then(|c| c.text()).unwrap();
+            assert!(copied.contains("git pull"), "{copied}");
+            click(cx, "dismiss");
+        }
         click(cx, "About");
         click(cx, "copy-details");
         let copied = cx.read_from_clipboard().and_then(|c| c.text()).unwrap();
