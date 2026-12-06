@@ -753,6 +753,9 @@ impl Rofiant {
         if !self.descending {
             v.reverse();
         }
+        if self.selected.is_some_and(|key| !v.iter().any(|p| (p.pid, p.start) == key)) {
+            self.selected = None;
+        }
         self.shown = v;
     }
 
@@ -761,7 +764,7 @@ impl Rofiant {
         let typing = self.search_focus.is_focused(window);
         let chosen = self
             .selected
-            .and_then(|key| self.procs.iter().find(|p| (p.pid, p.start) == key).cloned());
+            .and_then(|key| self.shown.iter().find(|p| (p.pid, p.start) == key).cloned());
         let force = chosen.as_ref().is_some_and(|p| self.asked == Some((p.pid, p.start)));
 
         let head = |id: &'static str, sort: Sort| {
@@ -1159,12 +1162,12 @@ impl Rofiant {
     fn dialog(&self, what: &Confirm, cx: &mut Context<Self>) -> impl IntoElement {
         let (title, detail, yes) = match what {
             Confirm::End(p, false) => (
-                format!("End {}?", p.name),
+                format!("End {} (PID {})?", p.name, p.pid),
                 "Unsaved work in it may be lost.",
                 "End process",
             ),
             Confirm::End(p, true) => (
-                format!("Force close {}?", p.name),
+                format!("Force close {} (PID {})?", p.name, p.pid),
                 "It gets no chance to save. Unsaved work will be lost.",
                 "Force close",
             ),
@@ -1565,6 +1568,23 @@ mod tests {
         app.read_with(cx, |t, _| assert_eq!(t.shown.len(), 1, "search {:?}", t.search));
         // The only row sits under the title bar, search box and column headings.
         let end = cx.debug_bounds("end").unwrap();
+        cx.simulate_click(point(px(400.), end.bottom() + px(60.)), Modifiers::default());
+        cx.run_until_parked();
+        assert_eq!(app.read_with(cx, |t, _| t.selected), Some(key));
+
+        app.update_in(cx, |t, _, cx| {
+            t.search = "no-matching-process-for-this-test".into();
+            cx.notify();
+        });
+        click(cx, "end");
+        assert!(app.read_with(cx, |t, _| t.selected.is_none() && t.confirm.is_none()));
+        assert!(child.try_wait().unwrap().is_none());
+
+        app.update_in(cx, |t, _, cx| {
+            t.search = key.0.to_string();
+            cx.notify();
+        });
+        cx.run_until_parked();
         cx.simulate_click(point(px(400.), end.bottom() + px(60.)), Modifiers::default());
         cx.run_until_parked();
         assert_eq!(app.read_with(cx, |t, _| t.selected), Some(key));
