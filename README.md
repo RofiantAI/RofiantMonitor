@@ -38,7 +38,7 @@ Try the fix, click **I tried that**, and Rofiant checks again.
 |---|---|
 | **Overview** | See how your PC is doing, which apps are using the most, and why it lagged |
 | **Processes** | Search, sort, pause and end what's running |
-| **History** | Look back at slowdowns Rofiant noticed by itself, and which app was using the most |
+| **History** | Look back at slowdowns Rofiant noticed by itself, and which app was using the most. It can notify you about them too. |
 | **Optimize** | Check for settings slowing your PC down, change the power mode, see what delays startup, choose which apps open at login, and free up disk space |
 | **Settings** | Pick a light or dark theme, make everything bigger, and choose what each page shows |
 
@@ -72,6 +72,7 @@ The first build takes a few minutes. After that, `./run.sh` starts quickly.
 | To use | You need |
 |---|---|
 | Power mode | `powerprofilesctl`, from power-profiles-daemon |
+| Desktop notifications | `notify-send`, from libnotify, and a notification app |
 | Emptying the trash | `gio`, from GLib |
 | Apps that open at login | A desktop that supports XDG autostart. Many tiling window managers don't by default. |
 | Graphics card readings | An AMD graphics card |
@@ -136,6 +137,7 @@ cargo test
 | `src/optimize.rs` | Power mode, login apps and disk space |
 | `src/apps.rs` | App names and icons |
 | `src/history.rs` | Noticing and saving slowdowns |
+| `src/notify.rs` | Desktop notifications |
 | `src/settings.rs` | Saving your settings |
 | `src/update.rs` | Checking for updates |
 

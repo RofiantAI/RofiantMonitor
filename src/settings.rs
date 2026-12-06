@@ -44,6 +44,8 @@ settings! {
     shade: bool = true,
     compact: bool = false,
     confirm_end: bool = true,
+    notify_app: bool = true,
+    notify_desktop: bool = true,
 }
 
 fn path() -> Option<PathBuf> {

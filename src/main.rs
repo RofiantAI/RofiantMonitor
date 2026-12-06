@@ -1,6 +1,7 @@
 mod apps;
 mod history;
 mod monitor;
+mod notify;
 mod optimize;
 mod settings;
 mod update;
@@ -82,6 +83,11 @@ fn light(dark: u32) -> u32 {
 const SIDEBAR_W: f32 = 208.;
 const RAIL_W: f32 = 54.;
 const RECHECK_SECS: usize = 10;
+/// Seconds that messages stay up.
+const ALERT_SECS: usize = 12;
+const NOTICE_TIME: Duration = Duration::from_secs(8);
+/// A PC that keeps struggling shouldn't fill the desktop with notifications.
+const DESKTOP_GAP: Duration = Duration::from_secs(5 * 60);
 
 // Lucide icons, the set Rofiant desktop uses (ISC license).
 struct Icons;
@@ -171,6 +177,7 @@ struct Motion {
     sidebar: (bool, Option<Instant>),
     dialog: (bool, Option<Instant>),
     notice: (Option<SharedString>, Option<Instant>),
+    alert: (bool, Option<Instant>),
     /// The switch last clicked in Settings.
     flip: Option<(&'static str, Instant)>,
     now: Progress,
@@ -183,6 +190,7 @@ struct Progress {
     sidebar: f32,
     dialog: f32,
     notice: f32,
+    alert: f32,
     flip: f32,
 }
 
@@ -262,6 +270,11 @@ struct Rofiant {
     events: Vec<history::Event>,
     spotter: history::Spotter,
     update: Update,
+    /// Whether the user is in Rofiant, not another app.
+    active: bool,
+    /// What to say about a slowdown, and the seconds left to show it.
+    alert: Option<(SharedString, usize)>,
+    last_desktop: Option<Instant>,
 }
 
 impl Rofiant {
@@ -330,16 +343,21 @@ impl Rofiant {
             events: history::load(),
             spotter: history::Spotter::new(),
             update: Update::NotChecked,
+            active: true,
+            alert: None,
+            last_desktop: None,
             motion: Motion {
                 page: (if settings.start_on_processes { Page::Processes } else { Page::Overview }, None),
                 sidebar: (settings.sidebar_open, None),
                 dialog: (false, None),
                 notice: (None, None),
+                alert: (false, None),
                 flip: None,
-                now: Progress { page: 1., sidebar: 1., dialog: 1., notice: 1., flip: 1. },
+                now: Progress { page: 1., sidebar: 1., dialog: 1., notice: 1., alert: 1., flip: 1. },
             },
             settings,
         };
+        cx.observe_window_activation(window, |t, window, _| t.active = window.is_window_active()).detach();
         // The sidebar shows what the checkup finds.
         this.work(|| Ok(()), cx);
         this
@@ -351,7 +369,15 @@ impl Rofiant {
             self.history.pop_front();
         }
         self.procs = procs;
-        self.spot();
+        self.spot(cx);
+        // Time only counts while someone's here to read it.
+        if self.active {
+            self.alert = self.alert.take().filter(|a| a.1 > 1).map(|(text, left)| (text, left - 1));
+        }
+        let (seen, since) = &self.motion.notice;
+        if self.active && *seen == self.notice && since.is_some_and(|s| s.elapsed() > NOTICE_TIME) {
+            self.notice = None;
+        }
         if let Some(count) = self.recheck.as_mut().and_then(|check| check.observe(started)) {
             self.recheck = None;
             self.diagnose(count);
@@ -360,16 +386,41 @@ impl Rofiant {
     }
 
     /// Adds a slowdown to the history when one starts.
-    fn spot(&mut self) {
+    fn spot(&mut self, cx: &mut Context<Self>) {
         let all = self.history.make_contiguous();
         let Some(recent) = all.len().checked_sub(5).map(|start| &all[start..]) else { return };
         let found = monitor::diagnose(recent, false);
         if self.spotter.see(history::title(found.cause).is_some()) {
+            let mut text = format!("{}.", history::title(found.cause).unwrap_or_default());
+            if let Some(app) = &found.app {
+                text.push_str(&format!(" {} was using the most.", self.app_name(app)));
+            }
+            let due = self.last_desktop.is_none_or(|last| last.elapsed() >= DESKTOP_GAP);
+            if self.settings.notify_desktop && !self.active && due {
+                self.last_desktop = Some(Instant::now());
+                self.notify_desktop(text.clone(), false, cx);
+            }
+            if self.settings.notify_app {
+                self.alert = Some((text.into(), ALERT_SECS));
+            }
             self.events.push(history::Event { time: history::now(), cause: found.cause, app: found.app });
             if let Err(e) = history::save(&mut self.events) {
                 self.notice = Some(e.into());
             }
         }
+    }
+
+    fn notify_desktop(&mut self, text: String, report_problems: bool, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let sent = cx.background_spawn(async move { notify::send("Your PC slowed down", &text) }).await;
+            if let (Err(e), true) = (sent, report_problems) {
+                let _ = this.update(cx, |t, cx| {
+                    t.notice = Some(e.into());
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
     }
 
     fn diagnose(&mut self, count: usize) {
@@ -392,16 +443,17 @@ impl Rofiant {
             (track(&mut m.sidebar, self.settings.sidebar_open), 200.),
             (track(&mut m.dialog, self.confirm.is_some()), 160.),
             (track(&mut m.notice, self.notice.clone()), 180.),
+            (track(&mut m.alert, self.alert.is_some()), 180.),
             (m.flip.map(|f| f.1), 140.),
         ];
         let on = self.settings.animations;
-        let [page, sidebar, dialog, notice, flip] = starts.map(|(start, ms)| match start {
+        let [page, sidebar, dialog, notice, alert, flip] = starts.map(|(start, ms)| match start {
             Some(start) if on => ease(start.elapsed(), ms),
             _ => 1.,
         });
-        m.now = Progress { page, sidebar, dialog, notice, flip };
+        m.now = Progress { page, sidebar, dialog, notice, alert, flip };
         // Only redraw while something is moving: this app shouldn't slow the PC down.
-        if [page, sidebar, dialog, notice, flip].iter().any(|p| *p < 1.) {
+        if [page, sidebar, dialog, notice, alert, flip].iter().any(|p| *p < 1.) {
             window.request_animation_frame();
         }
     }
@@ -676,10 +728,14 @@ impl Rofiant {
             .child(item(Page::About, "about", "About").mb(px(8.)))
     }
 
+    fn app_name(&self, program: &str) -> String {
+        self.installed.get(&program.to_lowercase()).map_or(program.to_string(), |k| k.name.clone())
+    }
+
     /// An app's friendly name and icon, or its first letter if it has none.
     fn app_face(&self, program: &str) -> (String, AnyElement) {
         let known = self.installed.get(&program.to_lowercase());
-        let name = known.map_or(program.to_string(), |k| k.name.clone());
+        let name = self.app_name(program);
         let picture = match known.and_then(|k| k.icon.clone()) {
             Some(path) => img(path).size(px(28.)).flex_none().into_any_element(),
             None => tile(name.chars().next().unwrap_or('?').to_uppercase().to_string()).into_any_element(),
@@ -1713,6 +1769,29 @@ impl Rofiant {
                     toggle("confirm-end", s.confirm_end, |s, v| s.confirm_end = v),
                 ),
             ]))
+            .child(section("Notifications"))
+            .child(group(vec![
+                row(
+                    "In Rofiant",
+                    "Show a message when your PC slows down",
+                    toggle("notify-app", s.notify_app, |s, v| s.notify_app = v),
+                ),
+                row(
+                    "On your desktop",
+                    "Notify you about slowdowns while you're using another app",
+                    toggle("notify-desktop", s.notify_desktop, |s, v| s.notify_desktop = v),
+                ),
+                row(
+                    "Try it",
+                    "See what both look like",
+                    self.button("test-alert", "Send a test", Kind::Outline).on_click(cx.listener(|t, _, _, cx| {
+                        let text = "This is only a test.";
+                        t.alert = Some((text.into(), ALERT_SECS));
+                        t.notify_desktop(text.into(), true, cx);
+                        cx.notify();
+                    })),
+                ),
+            ]))
             .child(section("Rofiant"))
             .child(group(vec![
                 self.update_row(cx),
@@ -2286,6 +2365,47 @@ impl Render for Rofiant {
                             ),
                     ),
             )
+            .when_some(self.alert.clone(), |d, (text, _)| {
+                d.child(
+                    card()
+                        .absolute()
+                        .top(px(56. - 8. * (1. - moving.alert)))
+                        .right(px(20.))
+                        .w(px(380.))
+                        .opacity(moving.alert)
+                        .occlude()
+                        .p(px(16.))
+                        .border_1()
+                        .border_color(rgb(BORDER))
+                        .shadow_lg()
+                        .child(
+                            div()
+                                .text_size(px(14.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(HOT))
+                                .child("Your PC slowed down"),
+                        )
+                        .child(div().mt(px(2.)).text_size(px(13.)).child(text))
+                        .child(
+                            div()
+                                .mt(px(12.))
+                                .flex()
+                                .gap(px(8.))
+                                .child(self.button("alert-history", "See history", Kind::Outline).on_click(
+                                    cx.listener(|t, _, _, cx| {
+                                        t.alert = None;
+                                        t.go(Page::History, cx);
+                                    }),
+                                ))
+                                .child(self.button("alert-dismiss", "Dismiss", Kind::Ghost).on_click(
+                                    cx.listener(|t, _, _, cx| {
+                                        t.alert = None;
+                                        cx.notify();
+                                    }),
+                                )),
+                        ),
+                )
+            })
             .when_some(self.notice.clone(), |d, text| {
                 d.child(
                     card()
@@ -2543,6 +2663,18 @@ mod tests {
         let saved = history::load();
         assert_eq!(saved.len(), 1);
         assert_eq!((saved[0].cause, saved[0].app.as_deref()), (monitor::Cause::Memory, Some("hog")));
+        let alert = |cx: &mut VisualTestContext| app.read_with(cx, |t, _| t.alert.clone());
+        assert!(alert(cx).is_some_and(|a| a.0.contains("hog was using the most")));
+        click(cx, "alert-dismiss");
+        assert!(alert(cx).is_none());
+        // It goes away by itself, but not before anyone's there to see it.
+        app.update(cx, |t, _| (t.alert, t.active) = (Some(("hi".into(), 2)), false));
+        wait(cx, 4);
+        assert!(alert(cx).is_some());
+        app.update(cx, |t, _| t.active = true);
+        wait(cx, 2);
+        assert!(alert(cx).is_none());
+
         click(cx, "clear-history");
         click(cx, "cancel");
         assert_eq!(history::load().len(), 1);
