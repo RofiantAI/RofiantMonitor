@@ -52,4 +52,4 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: >
           gh release create "$GITHUB_REF_NAME" rofiant-monitor-x86_64-linux.tar.gz
-          --draft --verify-tag --generate-notes --title "Rofiant Monitor ${GITHUB_REF_NAME#v}"
+          --draft --verify-tag --generate-notes --title "Rofiant ${GITHUB_REF_NAME#v}"

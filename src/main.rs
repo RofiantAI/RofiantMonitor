@@ -2092,7 +2092,7 @@ impl Rofiant {
                                     .text_size(px(28.))
                                     .line_height(px(34.))
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .child("Rofiant Monitor"),
+                                    .child("Rofiant"),
                             )
                             .child(div().mt(px(2.)).text_size(px(15.)).child("Find out why your PC just lagged."))
                             .child(div().mt(px(6.)).text_size(px(13.)).text_color(rgb(MUTED)).child(VERSION)),
@@ -2123,7 +2123,7 @@ impl Rofiant {
                     .child(section("Your PC"))
                     .child(self.button("copy-details", "Copy", Kind::Outline).on_click(cx.listener(
                         |t, _, _, cx| {
-                            let mut text = format!("Rofiant Monitor: {VERSION}\n");
+                            let mut text = format!("Rofiant: {VERSION}\n");
                             for (name, value) in &t.pc {
                                 text.push_str(&format!("{name}: {value}\n"));
                             }

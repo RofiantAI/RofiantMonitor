@@ -1,6 +1,6 @@
 [Desktop Entry]
 Type=Application
-Name=Rofiant Monitor
+Name=Rofiant
 Comment=Find out why your PC just lagged
 Exec=rofiant-monitor
 Icon=ca.rofiant.performance

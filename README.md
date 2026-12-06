@@ -2,7 +2,7 @@
 
 <img src="assets/logo-large.png" alt="Rofiant logo" width="96">
 
-# Rofiant Monitor
+# Rofiant
 
 **Find out why your PC just lagged.**
 
@@ -30,7 +30,7 @@ Rofiant remembers the last minute. When your PC stutters, click **Find out why i
 Try the fix, click **I tried that**, and Rofiant checks again.
 
 > [!NOTE]
-> Rofiant Monitor is new and still being tested. If it gets an answer wrong, please [open an issue](https://github.com/RofiantAI/RofiantMonitor/issues).
+> Rofiant is new and still being tested. If it gets an answer wrong, please [open an issue](https://github.com/RofiantAI/RofiantMonitor/issues).
 
 ## Features
 
@@ -55,7 +55,7 @@ You need a 64-bit Intel or AMD PC, a Linux version from 2022 or later, and a gra
    tar -xzf rofiant-monitor-x86_64-linux.tar.gz
    ./rofiant-monitor/install.sh
    ```
-3. Open **Rofiant Monitor** from your app menu.
+3. Open **Rofiant** from your app menu.
 
 It installs for you only, without a password, and tells you when there's an update.
 
@@ -176,6 +176,6 @@ cargo test
 
 ## License
 
-[GPL-3.0](LICENSE). You can use, change and share Rofiant Monitor. If you share a changed version, it has to stay open source too.
+[GPL-3.0](LICENSE). You can use, change and share Rofiant. If you share a changed version, it has to stay open source too.
 
 Uses [GPUI](https://gpui.rs), the [Inter](https://rsms.me/inter/) font and [Lucide](https://lucide.dev) icons.

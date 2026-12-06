@@ -7,7 +7,7 @@ pub fn send(title: &str, body: &str) -> Result<(), String> {
         return Ok(());
     }
     let mut command = Command::new("notify-send");
-    command.args(["--app-name", "Rofiant Monitor"]);
+    command.args(["--app-name", "Rofiant"]);
     let icon = concat!(env!("CARGO_MANIFEST_DIR"), "/assets/logo-large.png");
     // Downloads install the icon under the app's ID instead.
     let icon = if std::path::Path::new(icon).is_file() { icon } else { "ca.rofiant.performance" };
