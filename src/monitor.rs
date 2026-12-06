@@ -61,6 +61,7 @@ pub struct Monitor {
     last: Instant,
     pressure: [Option<u64>; 3],
     disk_sectors: HashMap<String, u64>,
+    process_starts: HashMap<Pid, u64>,
 }
 
 impl Monitor {
@@ -71,6 +72,7 @@ impl Monitor {
             last: Instant::now(),
             pressure: [None; 3],
             disk_sectors: HashMap::new(),
+            process_starts: HashMap::new(),
         }
     }
 
@@ -94,6 +96,7 @@ impl Monitor {
         let owner = |pid: &str| fs::metadata(format!("/proc/{pid}")).ok().map(|m| m.uid());
         let me = owner("self");
         let cores = self.sys.cpus().len().max(1) as f32;
+        let mut process_starts = HashMap::new();
         let procs: Vec<Proc> = self
             .sys
             .processes()
@@ -103,6 +106,7 @@ impl Monitor {
             .filter_map(|p| {
                 let pid = p.pid();
                 let start = process_start(pid).ok()?;
+                process_starts.insert(pid, start);
                 let d = p.disk_usage();
                 Some(Proc {
                     pid: p.pid(),
@@ -110,7 +114,7 @@ impl Monitor {
                     name: app_name(p),
                     cpu: (p.cpu_usage() / cores).min(100.),
                     mem: p.memory().saturating_sub(shared_memory(p.pid())),
-                    io: ((d.read_bytes + d.written_bytes) as f64 / secs) as u64,
+                    io: process_rate(self.process_starts.get(&pid).copied(), start, d.read_bytes + d.written_bytes, secs),
                     mine: owner(&pid.to_string()) == me,
                 })
             })
@@ -128,6 +132,7 @@ impl Monitor {
             self.pressure[i] = now;
         }
 
+        self.process_starts = process_starts;
         let disk_now = disk_sectors();
         let disk = (sector_delta(&self.disk_sectors, &disk_now) as f64 * 512. / secs) as u64;
         self.disk_sectors = disk_now;
@@ -264,6 +269,11 @@ pub fn heaviest(procs: &[Proc], mem_total: u64, count: usize) -> Vec<AppUse> {
     all.sort_by(|a, b| share(b).total_cmp(&share(a)));
     all.truncate(count);
     all
+}
+
+fn process_rate(previous_start: Option<u64>, start: u64, bytes: u64, seconds: f64) -> u64 {
+    // sysinfo's first delta is measured from zero rather than from the last sample.
+    if previous_start == Some(start) { (bytes as f64 / seconds) as u64 } else { 0 }
 }
 
 fn process_start(pid: Pid) -> std::io::Result<u64> {
@@ -560,6 +570,13 @@ mod tests {
         assert_eq!(result.cause, Cause::Unknown);
         assert!(result.detail.contains("Too few readings to assess memory pressure"));
         assert!(result.detail.contains("processor temperature"));
+    }
+
+    #[test]
+    fn process_rate_needs_an_existing_baseline() {
+        assert_eq!(process_rate(None, 9, 8_000, 0.5), 0);
+        assert_eq!(process_rate(Some(8), 9, 8_000, 0.5), 0);
+        assert_eq!(process_rate(Some(9), 9, 8_000, 0.5), 16_000);
     }
 
     #[test]
