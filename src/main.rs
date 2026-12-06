@@ -270,6 +270,8 @@ struct Rofiant {
     events: Vec<history::Event>,
     spotter: history::Spotter,
     update: Update,
+    /// Whether the user chose to update later.
+    update_later: bool,
     /// Whether the user is in Rofiant, not another app.
     active: bool,
     /// What to say about a slowdown, and the seconds left to show it.
@@ -343,6 +345,7 @@ impl Rofiant {
             events: history::load(),
             spotter: history::Spotter::new(),
             update: Update::NotChecked,
+            update_later: false,
             active: true,
             alert: None,
             last_desktop: None,
@@ -360,6 +363,10 @@ impl Rofiant {
         cx.observe_window_activation(window, |t, window, _| t.active = window.is_window_active()).detach();
         // The sidebar shows what the checkup finds.
         this.work(|| Ok(()), cx);
+        // Tests shouldn't depend on the internet.
+        if this.settings.auto_update_check && !cfg!(test) {
+            this.check_for_updates(cx);
+        }
         this
     }
 
@@ -1796,6 +1803,11 @@ impl Rofiant {
             .child(group(vec![
                 self.update_row(cx),
                 row(
+                    "Check automatically",
+                    "Ask GitHub for a newer version when Rofiant opens",
+                    toggle("auto-update", s.auto_update_check, |s, v| s.auto_update_check = v),
+                ),
+                row(
                     "Reset all settings",
                     "Go back to how everything started",
                     self.button("reset", "Reset", Kind::Outline)
@@ -1818,23 +1830,99 @@ impl Rofiant {
         cx.notify();
     }
 
-    fn update_row(&self, cx: &mut Context<Self>) -> Div {
+    fn install_update(&mut self, cx: &mut Context<Self>) {
+        self.update = Update::Installing;
+        cx.spawn(async move |this, cx| {
+            let done = cx.background_spawn(async { update::install() }).await;
+            let _ = this.update(cx, |t, cx| match done.and_then(|()| update::launch()) {
+                Ok(()) => {
+                    monitor::resume_all();
+                    cx.quit();
+                }
+                Err(e) => {
+                    t.update = Update::Available;
+                    t.notice = Some(e.into());
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn update_toast(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let installing = self.update == Update::Installing;
+        // Other messages use the same corner, and they leave by themselves.
+        if self.notice.is_some() || !(installing || self.update == Update::Available && !self.update_later) {
+            return None;
+        }
+        let (title, detail) = if installing {
+            ("Updating Rofiant", "This can take a few minutes. Rofiant will restart when it's done.")
+        } else {
+            ("Update available", "There's a newer version of Rofiant.")
+        };
+        let toast = card()
+            .absolute()
+            .bottom(px(16.))
+            .right(px(16.))
+            .w(px(340.))
+            .occlude()
+            .p(px(16.))
+            .border_1()
+            .border_color(rgb(BORDER))
+            .shadow_lg()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .text_size(px(14.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(title)
+                    .when(installing, |d| d.child(spinner("installing", BRAND, self.settings.animations))),
+            )
+            .child(div().mt(px(2.)).text_size(px(13.)).text_color(rgb(MUTED)).child(detail))
+            .when(!installing, |d| {
+                d.child(
+                    div()
+                        .mt(px(12.))
+                        .flex()
+                        .gap(px(8.))
+                        .child(
+                            self.button("toast-update", "Update and restart", Kind::Primary)
+                                .on_click(cx.listener(|t, _, _, cx| t.install_update(cx))),
+                        )
+                        .child(self.button("toast-later", "Later", Kind::Ghost).on_click(cx.listener(
+                            |t, _, _, cx| {
+                                t.update_later = true;
+                                cx.notify();
+                            },
+                        ))),
+                )
+            });
+        Some(if self.settings.animations {
+            toast
+                .with_animation("update-toast", Animation::new(Duration::from_millis(180)), |d, t| d.opacity(t))
+                .into_any_element()
+        } else {
+            toast.into_any_element()
+        })
+    }
+
+    fn update_row(&self, cx: &Context<Self>) -> Div {
         let detail = match &self.update {
             Update::NotChecked => "See if there's a newer version of Rofiant",
             Update::Checking => "Asking GitHub",
             Update::Latest => "You have the latest version",
-            Update::Available => "There's a newer version. Copy the command, then paste it in a terminal.",
+            Update::Available => "There's a newer version",
+            Update::Installing => "Updating. Rofiant will restart when it's done.",
             Update::Failed(why) => why,
         };
         let control = match &self.update {
-            Update::Checking => spinner("updating", MUTED, self.settings.animations),
+            Update::Checking | Update::Installing => spinner("updating", MUTED, self.settings.animations),
             Update::Available => self
-                .button("copy-update", "Copy update command", Kind::Primary)
-                .on_click(cx.listener(|t, _, _, cx| {
-                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(update::command()));
-                    t.notice = Some("Copied. Close Rofiant, then paste it in a terminal.".into());
-                    cx.notify();
-                }))
+                .button("update", "Update and restart", Kind::Primary)
+                .on_click(cx.listener(|t, _, _, cx| t.install_update(cx)))
                 .into_any_element(),
             _ => self
                 .button("check-updates", "Check for updates", Kind::Outline)
@@ -2406,6 +2494,7 @@ impl Render for Rofiant {
                         ),
                 )
             })
+            .children(self.update_toast(cx))
             .when_some(self.notice.clone(), |d, text| {
                 d.child(
                     card()
@@ -2683,18 +2772,19 @@ mod tests {
         assert!(history::load().is_empty());
 
         click(cx, "About");
-        // Set by hand: tests shouldn't depend on the internet.
-        for page in ["About", "Settings"] {
+        // Set by hand: tests shouldn't depend on the internet, and can't really update.
+        app.update(cx, |t, cx| {
+            t.update = Update::Available;
+            cx.notify();
+        });
+        for (page, button) in [("Overview", "toast-update"), ("About", "update"), ("Settings", "update")] {
             click(cx, page);
-            app.update(cx, |t, cx| {
-                t.update = Update::Available;
-                cx.notify();
-            });
-            click(cx, "copy-update");
-            let copied = cx.read_from_clipboard().and_then(|c| c.text()).unwrap();
-            assert!(copied.contains("git pull"), "{copied}");
+            click(cx, button);
+            assert!(app.read_with(cx, |t, _| t.update == Update::Available && t.notice.is_some()), "can retry");
             click(cx, "dismiss");
         }
+        click(cx, "toast-later");
+        assert!(app.update(cx, |t, cx| t.update_toast(cx).is_none()));
         click(cx, "About");
         click(cx, "copy-details");
         let copied = cx.read_from_clipboard().and_then(|c| c.text()).unwrap();

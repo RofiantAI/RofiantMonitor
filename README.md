@@ -108,7 +108,7 @@ Linux keeps track of how long programs are held up, called [pressure stall infor
 
 ## Privacy
 
-Everything stays on your PC. Rofiant has no accounts, ads, tracking or AI, and doesn't send your data anywhere. It only goes online when you click **Check for updates**, which asks GitHub for the newest version.
+Everything stays on your PC. Rofiant has no accounts, ads, tracking or AI, and doesn't send your data anywhere. It only goes online for updates: it asks GitHub for the newest version when it opens, which you can turn off in Settings, or when you click **Check for updates**. It downloads an update only when you click **Update and restart**.
 
 Detailed activity is kept in memory for one minute and is gone when you close the app. The last 200 slowdowns are saved in `~/.local/state/rofiant-monitor`: when each happened, the cause, and the app using the most. You can clear them on the History page. Your settings are saved in `~/.config/rofiant-monitor`.
 
@@ -139,7 +139,7 @@ cargo test
 | `src/history.rs` | Noticing and saving slowdowns |
 | `src/notify.rs` | Desktop notifications |
 | `src/settings.rs` | Saving your settings |
-| `src/update.rs` | Checking for updates |
+| `src/update.rs` | Checking for and installing updates |
 
 ## License
 
