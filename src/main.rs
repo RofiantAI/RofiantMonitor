@@ -29,8 +29,10 @@ const FG: u32 = 0xf7f7f7;
 const MUTED: u32 = 0xa6a6a6;
 const RING: u32 = 0xbfbfbf;
 const RED: u32 = 0xdc2828;
-/// The only color outside buttons. It marks trouble, so nothing calm may use it.
-const HOT: u32 = 0xff6f61;
+/// The logo's color, for the main button and whatever is selected or switched on.
+const BRAND: u32 = 0xff6f61;
+/// Marks trouble, so nothing calm may use it.
+const HOT: u32 = 0xffb547;
 
 static LIGHT: AtomicBool = AtomicBool::new(false);
 static ZOOM: AtomicU32 = AtomicU32::new(100);
@@ -56,17 +58,14 @@ fn light(dark: u32) -> u32 {
         BORDER => 0xdedede,
         FG => 0x171717,
         MUTED | RING => 0x666666,
-        HOT => 0xc2321f,
+        HOT => 0x8f5600,
         // Panels, hovered rows, and the current and hovered sidebar items.
         0x2b2b2b => 0xf6f6f6,
         0x363636 => 0xebebeb,
         0x2a2a2a => 0xe2e2e2,
         0x1e1e1e => 0xe8e8e8,
-        // Primary button: hover and text. Switches: off track and knob.
-        0xdedede => 0x333333,
-        0x000000 => 0xffffff,
+        // A switch that's off.
         0x4a4a4a => 0xc4c4c4,
-        0xd6d6d6 => 0xffffff,
         other => other,
     }
 }
@@ -553,7 +552,7 @@ impl Rofiant {
                 .when(self.confirm.is_none(), |d| {
                     d.tab_index(0).focus(|s| s.border_color(rgb(RING)))
                 })
-                .child(icon(name, 16., if on { FG } else { MUTED }))
+                .child(icon(name, 16., if on { BRAND } else { MUTED }))
                 .map(|d| if open { d.child(label) } else { d.tooltip(tip(label)) })
                 .on_click(cx.listener(move |t, _, _, cx| t.go(page, cx)))
         };
@@ -656,7 +655,7 @@ impl Rofiant {
             actions = actions.child(
                 self.button("why", label, Kind::Primary)
                     .when(!ready, |d| {
-                        d.opacity(0.5).gap(px(10.)).child(spinner("ready", 0x000000, self.settings.animations))
+                        d.opacity(0.5).gap(px(10.)).child(spinner("ready", 0x171717, self.settings.animations))
                     })
                     .when(ready, |d| {
                         d.on_click(cx.listener(|t, _, _, cx| {
@@ -1524,7 +1523,7 @@ impl Rofiant {
 
 fn button(id: impl Into<ElementId>, label: impl Into<SharedString>, kind: Kind, tab: bool) -> Stateful<Div> {
     let (bg, fg, hover) = match kind {
-        Kind::Primary => (Some(FG), 0x000000, 0xdedede),
+        Kind::Primary => (Some(BRAND), 0x171717, 0xff8a7e),
         Kind::Destructive => (Some(RED), 0xffffff, 0xc42424),
         Kind::Outline | Kind::Ghost => (None, FG, ACCENT),
     };
@@ -1549,8 +1548,7 @@ fn button(id: impl Into<ElementId>, label: impl Into<SharedString>, kind: Kind, 
         .when_some(bg, |d, c| d.bg(rgb(c)))
         .hover(move |s| s.bg(rgb(hover)))
         .active(|s| s.opacity(0.8))
-        // Blue-free palette: on white and red buttons only a contrasting edge shows focus.
-        .when(tab, |d| d.tab_index(0).focus(move |s| s.border_color(rgb(if kind == Kind::Primary { 0x707070 } else { FG }))))
+        .when(tab, |d| d.tab_index(0).focus(|s| s.border_color(rgb(FG))))
         .child(label.into())
 }
 
@@ -1716,9 +1714,9 @@ fn switch(id: impl Into<ElementId>, on: bool, slide: f32, tab: bool) -> Stateful
         .border_1()
         .border_color(rgba(0))
         .cursor_pointer()
-        .bg(rgb(if on { FG } else { 0x4a4a4a }))
-        .when(tab, |d| d.tab_index(0).focus(|s| s.border_color(rgb(0x8a8a8a))))
-        .child(div().size(px(18.)).ml(px(16. * slide)).rounded_full().bg(rgb(if on { 0x000000 } else { 0xd6d6d6 })))
+        .bg(rgb(if on { BRAND } else { 0x4a4a4a }))
+        .when(tab, |d| d.tab_index(0).focus(|s| s.border_color(rgb(FG))))
+        .child(div().size(px(18.)).ml(px(16. * slide)).rounded_full().bg(rgb(0xffffff)))
 }
 
 /// Full desktops are few and well known, so any other name is a window manager.
