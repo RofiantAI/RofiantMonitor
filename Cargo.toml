@@ -1,0 +1,19 @@
+[package]
+name = "rofiant"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-only"
+repository = "https://github.com/RofiantAI/RofiantMonitor"
+
+[dependencies]
+gpui = "0.2.2"
+sysinfo = { version = "0.37", default-features = false, features = ["system", "component"] }
+
+[profile.release]
+strip = true
+lto = "thin"
+
+# xattr 0.2.3 uses ENOATTR, which newer libc dropped on Linux (same value as ENODATA).
+# Remove once GPUI updates it.
+[patch.crates-io]
+xattr = { path = "vendor/xattr" }

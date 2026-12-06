@@ -1,0 +1,435 @@
+use std::{collections::HashMap, fs, time::Instant};
+use sysinfo::{Components, Pid, ProcessRefreshKind, ProcessesToUpdate, Signal, System, UpdateKind};
+
+pub const WINDOW: usize = 60;
+
+#[derive(Clone)]
+pub struct Proc {
+    pub pid: Pid,
+    pub start: u64,
+    pub name: String,
+    /// Share of the whole processor, 0-100.
+    pub cpu: f32,
+    pub mem: u64,
+    /// Bytes per second.
+    pub io: u64,
+}
+
+#[derive(Clone, Default)]
+pub struct AppUse {
+    pub name: String,
+    pub cpu: f32,
+    pub mem: u64,
+    pub io: u64,
+}
+
+/// Percent of the last second that work sat waiting (Linux pressure stall information).
+#[derive(Clone, Copy, Default)]
+pub struct Stall {
+    pub cpu: Option<f32>,
+    pub mem: Option<f32>,
+    pub io: Option<f32>,
+}
+
+#[derive(Clone, Default)]
+pub struct Sample {
+    pub cpu: f32,
+    pub mem_used: u64,
+    pub mem_total: u64,
+    pub disk: u64,
+    pub temp: Option<f32>,
+    pub stall: Stall,
+    pub apps: Vec<AppUse>,
+}
+
+pub struct Monitor {
+    sys: System,
+    components: Components,
+    last: Instant,
+    pressure: [Option<u64>; 3],
+    disk_bytes: Option<u64>,
+}
+
+impl Monitor {
+    pub fn new() -> Self {
+        Self {
+            sys: System::new(),
+            components: Components::new_with_refreshed_list(),
+            last: Instant::now(),
+            pressure: [None; 3],
+            disk_bytes: None,
+        }
+    }
+
+    pub fn sample(&mut self) -> (Sample, Vec<Proc>) {
+        self.sys.refresh_cpu_usage();
+        self.sys.refresh_memory();
+        self.sys.refresh_processes_specifics(
+            ProcessesToUpdate::All,
+            true,
+            ProcessRefreshKind::nothing()
+                .with_cpu()
+                .with_memory()
+                .with_disk_usage()
+                .with_exe(UpdateKind::OnlyIfNotSet)
+                .without_tasks(),
+        );
+        self.components.refresh(false);
+        let secs = self.last.elapsed().as_secs_f64().max(0.05);
+        self.last = Instant::now();
+
+        let cores = self.sys.cpus().len().max(1) as f32;
+        let procs: Vec<Proc> = self
+            .sys
+            .processes()
+            .values()
+            // pid 2 is kthreadd: its children are kernel threads, not apps.
+            .filter(|p| p.pid().as_u32() != 2 && p.parent().map(Pid::as_u32) != Some(2))
+            .map(|p| {
+                let d = p.disk_usage();
+                Proc {
+                    pid: p.pid(),
+                    start: p.start_time(),
+                    name: app_name(p),
+                    cpu: (p.cpu_usage() / cores).min(100.),
+                    mem: p.memory().saturating_sub(shared_memory(p.pid())),
+                    io: ((d.read_bytes + d.written_bytes) as f64 / secs) as u64,
+                }
+            })
+            .collect();
+
+        let mut stalls = [None; 3];
+        for (i, kind) in ["cpu", "memory", "io"].iter().enumerate() {
+            let now = fs::read_to_string(format!("/proc/pressure/{kind}"))
+                .ok()
+                .and_then(|t| pressure_total(&t));
+            if let (Some(now), Some(before)) = (now, self.pressure[i]) {
+                let percent = now.saturating_sub(before) as f64 / (secs * 1e6) * 100.;
+                stalls[i] = Some(percent.min(100.) as f32);
+            }
+            self.pressure[i] = now;
+        }
+
+        let disk_now = disk_bytes();
+        let disk = match (disk_now, self.disk_bytes) {
+            (Some(now), Some(before)) => (now.saturating_sub(before) as f64 / secs) as u64,
+            _ => 0,
+        };
+        self.disk_bytes = disk_now;
+
+        let sample = Sample {
+            cpu: self.sys.global_cpu_usage(),
+            mem_used: self.sys.used_memory(),
+            mem_total: self.sys.total_memory(),
+            disk,
+            temp: self
+                .components
+                .iter()
+                .filter(|c| is_cpu_sensor(c.label()))
+                .filter_map(|c| c.temperature())
+                .filter(|t| t.is_finite())
+                .reduce(f32::max),
+            stall: Stall { cpu: stalls[0], mem: stalls[1], io: stalls[2] },
+            apps: top_apps(&procs),
+        };
+        (sample, procs)
+    }
+}
+
+fn app_name(p: &sysinfo::Process) -> String {
+    // Firefox and others rename their threads, so the program file is the better name.
+    // Some programs live in a file named after their version; those keep the process name.
+    p.exe()
+        .and_then(|e| e.file_name())
+        .map(|n| n.to_string_lossy().trim_end_matches(" (deleted)").to_string())
+        .filter(|n| !n.is_empty() && !n.starts_with(|c: char| c.is_ascii_digit()))
+        .unwrap_or_else(|| p.name().to_string_lossy().into_owned())
+}
+
+/// Shared pages would otherwise be counted once per browser tab.
+fn shared_memory(pid: Pid) -> u64 {
+    fs::read_to_string(format!("/proc/{pid}/statm"))
+        .ok()
+        .and_then(|s| s.split_whitespace().nth(2)?.parse::<u64>().ok())
+        // shortcut: assumes 4 KB pages, read the real page size if this ships on ARM.
+        .map_or(0, |pages| pages * 4096)
+}
+
+fn is_cpu_sensor(label: &str) -> bool {
+    let l = label.to_lowercase();
+    ["k10temp", "coretemp", "zenpower", "cpu_thermal"].iter().any(|s| l.contains(s))
+}
+
+fn pressure_total(text: &str) -> Option<u64> {
+    text.lines()
+        .find(|l| l.starts_with("some"))?
+        .rsplit_once("total=")?
+        .1
+        .trim()
+        .parse()
+        .ok()
+}
+
+fn disk_bytes() -> Option<u64> {
+    let mut sectors = 0u64;
+    for dev in fs::read_dir("/sys/block").ok()?.flatten() {
+        let name = dev.file_name().to_string_lossy().into_owned();
+        if ["loop", "ram", "zram", "dm-", "md"].iter().any(|p| name.starts_with(p)) {
+            continue;
+        }
+        let stat = fs::read_to_string(dev.path().join("stat")).unwrap_or_default();
+        let f: Vec<u64> = stat.split_whitespace().filter_map(|x| x.parse().ok()).collect();
+        if f.len() > 6 {
+            sectors += f[2] + f[6];
+        }
+    }
+    Some(sectors * 512)
+}
+
+fn top_apps(procs: &[Proc]) -> Vec<AppUse> {
+    let mut map: HashMap<&str, AppUse> = HashMap::new();
+    for p in procs {
+        let a = map.entry(&p.name).or_default();
+        a.cpu += p.cpu;
+        a.mem += p.mem;
+        a.io += p.io;
+    }
+    let mut all: Vec<AppUse> =
+        map.into_iter().map(|(n, a)| AppUse { name: n.to_string(), ..a }).collect();
+    // History only needs the leader of each kind.
+    let mut keep: Vec<AppUse> = Vec::new();
+    for key in [|a: &AppUse| a.cpu as f64, |a: &AppUse| a.mem as f64, |a: &AppUse| a.io as f64] {
+        all.sort_by(|a, b| key(b).total_cmp(&key(a)));
+        if let Some(a) = all.first() {
+            if !keep.iter().any(|k| k.name == a.name) {
+                keep.push(a.clone());
+            }
+        }
+    }
+    keep
+}
+
+/// Ends a process only if it is still the one the user picked: Linux reuses pids.
+pub fn end_process(target: &Proc, force: bool) -> Result<(), String> {
+    const SESSION: [&str; 9] = [
+        "systemd", "dbus-broker", "dbus-daemon", "mango", "kwin_wayland", "gnome-shell",
+        "Hyprland", "sway", "Xwayland",
+    ];
+    if SESSION.contains(&target.name.as_str()) {
+        return Err(format!("{} runs your desktop session. Ending it would log you out.", target.name));
+    }
+    let mut sys = System::new();
+    sys.refresh_processes_specifics(
+        ProcessesToUpdate::Some(&[target.pid]),
+        true,
+        ProcessRefreshKind::nothing(),
+    );
+    match sys.process(target.pid) {
+        Some(p) if p.start_time() == target.start => {
+            let signal = if force { Signal::Kill } else { Signal::Term };
+            match p.kill_with(signal) {
+                Some(true) => Ok(()),
+                _ => Err(format!("{} belongs to the system, so it can't be ended from here.", target.name)),
+            }
+        }
+        _ => Err(format!("{} has already closed.", target.name)),
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Cause {
+    Memory,
+    Processor,
+    Disk,
+    Heat,
+    OneApp,
+    Unknown,
+}
+
+#[derive(Clone)]
+pub struct Diagnosis {
+    pub cause: Cause,
+    pub title: String,
+    pub detail: String,
+    pub advice: String,
+    pub app: Option<String>,
+}
+
+/// Highest 3-second average, and where it ended. One-second spikes are normal.
+fn peak(samples: &[Sample], f: impl Fn(&Sample) -> Option<f32>) -> Option<(f32, usize)> {
+    samples
+        .windows(3)
+        .enumerate()
+        .filter_map(|(i, w)| {
+            let v: Vec<f32> = w.iter().filter_map(&f).collect();
+            (v.len() == 3).then(|| (v.iter().sum::<f32>() / 3., i + 2))
+        })
+        .max_by(|a, b| a.0.total_cmp(&b.0))
+}
+
+fn leader(s: &Sample, key: impl Fn(&AppUse) -> f64) -> Option<&AppUse> {
+    s.apps.iter().max_by(|a, b| key(a).total_cmp(&key(b)))
+}
+
+pub fn diagnose(samples: &[Sample]) -> Diagnosis {
+    let is = |f: fn(&Sample) -> Option<f32>, limit: f32| peak(samples, f).filter(|p| p.0 >= limit);
+
+    // Memory first: running out of it also makes the disk and processor look busy.
+    if let Some((_, i)) = is(|s| s.stall.mem, 10.) {
+        let s = &samples[i];
+        let app = leader(s, |a| a.mem as f64);
+        return Diagnosis {
+            cause: Cause::Memory,
+            title: "Your PC ran short of memory".into(),
+            detail: match app {
+                Some(a) => format!(
+                    "{} of {} was in use. {} was using the most, about {}.",
+                    bytes(s.mem_used), bytes(s.mem_total), a.name, bytes(a.mem)
+                ),
+                None => format!("{} of {} was in use.", bytes(s.mem_used), bytes(s.mem_total)),
+            },
+            advice: "Close that app, or some of its tabs or files, if you don't need them.".into(),
+            app: app.map(|a| a.name.clone()),
+        };
+    }
+    let busy = |s: &Sample| (s.stall.cpu.unwrap_or(100.) >= 10.).then_some(s.cpu);
+    if let Some((v, i)) = peak(samples, busy).filter(|p| p.0 >= 85.) {
+        let app = leader(&samples[i], |a| a.cpu as f64);
+        return Diagnosis {
+            cause: Cause::Processor,
+            title: "Your processor was maxed out".into(),
+            detail: match app {
+                Some(a) => format!("It reached {v:.0}%. {} was using the most, about {:.0}%.", a.name, a.cpu),
+                None => format!("It reached {v:.0}%."),
+            },
+            advice: "Wait for that app to finish what it's doing, or close it.".into(),
+            app: app.map(|a| a.name.clone()),
+        };
+    }
+    if let Some((v, i)) = is(|s| s.stall.io, 25.) {
+        let app = leader(&samples[i], |a| a.io as f64).filter(|a| a.io > 1_000_000);
+        return Diagnosis {
+            cause: Cause::Disk,
+            title: "Apps were waiting for your disk".into(),
+            detail: match app {
+                Some(a) => format!("Something was waiting {v:.0}% of the time. {} was using the disk most.", a.name),
+                None => format!("Something was waiting {v:.0}% of the time, but no single app stood out."),
+            },
+            advice: "Let downloads, updates and file copies finish, then check again.".into(),
+            app: app.map(|a| a.name.clone()),
+        };
+    }
+    if let Some((v, _)) = is(|s| s.temp, 95.) {
+        return Diagnosis {
+            cause: Cause::Heat,
+            title: "Your processor was very hot".into(),
+            detail: format!("It reached {v:.0}°C. Processors may slow themselves down at that heat."),
+            advice: "Check that the vents are clear and the fans are spinning.".into(),
+            app: None,
+        };
+    }
+    if samples.len() >= 5 {
+        let cores = std::thread::available_parallelism().map_or(1, |n| n.get()) as f32;
+        let last = &samples[samples.len() - 5..];
+        if let Some(a) = leader(&last[4], |a| a.cpu as f64) {
+            let stuck = last.iter().all(|s| {
+                s.apps.iter().any(|x| x.name == a.name && x.cpu * cores >= 90.)
+            });
+            if stuck {
+                return Diagnosis {
+                    cause: Cause::OneApp,
+                    title: format!("{} might be the problem", a.name),
+                    detail: "Your PC has power to spare, but this app has been working flat out.".into(),
+                    advice: "If this is the app that lagged, try restarting it.".into(),
+                    app: Some(a.name.clone()),
+                };
+            }
+        }
+    }
+    Diagnosis {
+        cause: Cause::Unknown,
+        title: "Nothing looked overloaded".into(),
+        detail: format!(
+            "Memory, processor, disk and heat looked fine for the last {} seconds.",
+            samples.len()
+        ),
+        advice: "The cause could be your internet, graphics card, or the app itself. Check again right after it lags.".into(),
+        app: None,
+    }
+}
+
+pub fn bytes(n: u64) -> String {
+    const GB: f64 = 1073741824.;
+    const MB: f64 = 1048576.;
+    let n = n as f64;
+    if n >= GB {
+        format!("{:.1} GB", n / GB)
+    } else if n >= MB {
+        format!("{:.0} MB", n / MB)
+    } else {
+        format!("{:.0} KB", n / 1024.)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn calm() -> Sample {
+        Sample {
+            cpu: 10.,
+            mem_used: 4 << 30,
+            mem_total: 16 << 30,
+            temp: Some(50.),
+            stall: Stall { cpu: Some(0.), mem: Some(0.), io: Some(0.) },
+            apps: vec![AppUse { name: "firefox".into(), cpu: 1., mem: 3 << 30, io: 9_000_000 }],
+            ..Default::default()
+        }
+    }
+
+    fn lag(change: fn(&mut Sample), secs: usize) -> Cause {
+        let mut v = vec![calm(); 30];
+        v[10..10 + secs].iter_mut().for_each(change);
+        diagnose(&v).cause
+    }
+
+    #[test]
+    fn names_the_right_cause() {
+        assert_eq!(lag(|_| {}, 5), Cause::Unknown);
+        assert_eq!(lag(|s| s.stall.mem = Some(40.), 5), Cause::Memory);
+        assert_eq!(lag(|s| s.stall.io = Some(60.), 5), Cause::Disk);
+        assert_eq!(lag(|s| s.temp = Some(99.), 5), Cause::Heat);
+        assert_eq!(lag(|s| (s.cpu, s.stall.cpu) = (99., Some(50.)), 5), Cause::Processor);
+        // Kernels without pressure info still get a processor answer.
+        assert_eq!(lag(|s| (s.cpu, s.stall.cpu) = (99., None), 5), Cause::Processor);
+        // Short on memory also hammers the disk: memory is the real cause.
+        assert_eq!(lag(|s| (s.stall.mem, s.stall.io) = (Some(40.), Some(90.)), 5), Cause::Memory);
+        // Busy but nothing had to wait, so it wasn't lag.
+        assert_eq!(lag(|s| (s.cpu, s.stall.cpu) = (99., Some(0.)), 5), Cause::Unknown);
+        // One-second spike.
+        assert_eq!(lag(|s| s.stall.io = Some(60.), 1), Cause::Unknown);
+        assert_eq!(diagnose(&[]).cause, Cause::Unknown);
+    }
+
+    #[test]
+    fn reads_pressure() {
+        let t = "some avg10=0.00 avg60=0.16 avg300=0.79 total=314734022\nfull avg10=0.00 total=7\n";
+        assert_eq!(pressure_total(t), Some(314734022));
+        assert_eq!(pressure_total(""), None);
+    }
+
+    #[test]
+    fn ends_only_the_chosen_process() {
+        let mut child = std::process::Command::new("sleep").arg("60").spawn().unwrap();
+        let pid = Pid::from_u32(child.id());
+        let mut sys = System::new();
+        sys.refresh_processes_specifics(ProcessesToUpdate::Some(&[pid]), true, ProcessRefreshKind::nothing());
+        let start = sys.process(pid).unwrap().start_time();
+        let mut p = Proc { pid, start: start + 100, name: "sleep".into(), cpu: 0., mem: 0, io: 0 };
+        assert!(end_process(&p, false).is_err(), "reused pid must be refused");
+        assert!(child.try_wait().unwrap().is_none());
+        p.start = start;
+        assert!(end_process(&p, false).is_ok());
+        child.wait().unwrap();
+    }
+}
