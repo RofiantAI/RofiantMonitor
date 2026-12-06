@@ -149,7 +149,7 @@ impl Monitor {
                 .reduce(f32::max),
             gpu: read_gpu(Path::new("/sys/class/drm")),
             stall: Stall { cpu: stalls[0], mem: stalls[1], io: stalls[2] },
-            apps: top_apps(&procs),
+            apps: by_app(&procs),
         };
         (sample, procs)
     }
@@ -259,20 +259,6 @@ pub fn heaviest(procs: &[Proc], mem_total: u64, count: usize) -> Vec<AppUse> {
     all
 }
 
-fn top_apps(procs: &[Proc]) -> Vec<AppUse> {
-    let mut all = by_app(procs);
-    // History only needs the leader of each kind.
-    let mut keep: Vec<AppUse> = Vec::new();
-    for key in [|a: &AppUse| a.cpu as f64, |a: &AppUse| a.mem as f64, |a: &AppUse| a.io as f64] {
-        all.sort_by(|a, b| key(b).total_cmp(&key(a)));
-        if let Some(a) = all.first() {
-            if !keep.iter().any(|k| k.name == a.name) {
-                keep.push(a.clone());
-            }
-        }
-    }
-    keep
-
 fn process_start(pid: Pid) -> std::io::Result<u64> {
     let stat = fs::read_to_string(format!("/proc/{pid}/stat"))?;
     stat.rsplit_once(')')
@@ -348,6 +334,17 @@ fn leader(s: &Sample, key: impl Fn(&AppUse) -> f64) -> Option<&AppUse> {
     s.apps.iter().max_by(|a, b| key(a).total_cmp(&key(b)))
 }
 
+fn window_leader(samples: &[Sample], end: usize, key: impl Fn(&AppUse) -> f64) -> Option<(&str, f64)> {
+    let mut totals = HashMap::new();
+    for app in samples[end - 2..=end].iter().flat_map(|sample| &sample.apps) {
+        *totals.entry(app.name.as_str()).or_insert(0.) += key(app);
+    }
+    totals.into_iter()
+        .filter(|(_, value)| *value > 0.)
+        .max_by(|a, b| a.1.total_cmp(&b.1).then_with(|| b.0.cmp(a.0)))
+        .map(|(name, total)| (name, total / 3.))
+}
+
 pub fn degrees(celsius: f32, fahrenheit: bool) -> String {
     if fahrenheit { format!("{:.0}°F", celsius * 1.8 + 32.) } else { format!("{celsius:.0}°C") }
 }
@@ -358,46 +355,46 @@ pub fn diagnose(samples: &[Sample], fahrenheit: bool) -> Diagnosis {
     // Memory first: running out of it also makes the disk and processor look busy.
     if let Some((_, i)) = is(|s| s.stall.mem, 10.) {
         let s = &samples[i];
-        let app = leader(s, |a| a.mem as f64);
+        let app = window_leader(samples, i, |a| a.mem as f64);
         return Diagnosis {
             cause: Cause::Memory,
             title: "Your PC ran short of memory".into(),
             detail: match app {
-                Some(a) => format!(
-                    "{} of {} was in use. {} was using the most, about {}.",
-                    bytes(s.mem_used), bytes(s.mem_total), a.name, bytes(a.mem)
+                Some((name, mem)) => format!(
+                    "{} of {} was in use at the end of the spike. {name} averaged the most, about {}.",
+                    bytes(s.mem_used), bytes(s.mem_total), bytes(mem as u64)
                 ),
                 None => format!("{} of {} was in use.", bytes(s.mem_used), bytes(s.mem_total)),
             },
-            advice: "Close that app, or some of its tabs or files, if you don't need them.".into(),
-            app: app.map(|a| a.name.clone()),
+            advice: "Close unused apps or tabs to free memory.".into(),
+            app: app.map(|(name, _)| name.to_string()),
         };
     }
     let busy = |s: &Sample| (s.stall.cpu.unwrap_or(100.) >= 10.).then_some(s.cpu);
     if let Some((v, i)) = peak(samples, busy).filter(|p| p.0 >= 85.) {
-        let app = leader(&samples[i], |a| a.cpu as f64);
+        let app = window_leader(samples, i, |a| a.cpu as f64);
         return Diagnosis {
             cause: Cause::Processor,
             title: "Your processor was maxed out".into(),
             detail: match app {
-                Some(a) => format!("It reached {v:.0}%. {} was using the most, about {:.0}%.", a.name, a.cpu),
-                None => format!("It reached {v:.0}%."),
+                Some((name, cpu)) => format!("It averaged {v:.0}%. {name} used the most, averaging {cpu:.0}%."),
+                None => format!("It averaged {v:.0}%."),
             },
-            advice: "Wait for that app to finish what it's doing, or close it.".into(),
-            app: app.map(|a| a.name.clone()),
+            advice: "Let active apps finish, or close apps you no longer need.".into(),
+            app: app.map(|(name, _)| name.to_string()),
         };
     }
     if let Some((v, i)) = is(|s| s.stall.io, 25.) {
-        let app = leader(&samples[i], |a| a.io as f64).filter(|a| a.io > 1_000_000);
+        let app = window_leader(samples, i, |a| a.io as f64).filter(|(_, io)| *io > 1_000_000.);
         return Diagnosis {
             cause: Cause::Disk,
             title: "Apps were waiting for your disk".into(),
             detail: match app {
-                Some(a) => format!("Something was waiting {v:.0}% of the time. {} was using the disk most.", a.name),
+                Some((name, _)) => format!("Something was waiting {v:.0}% of the time. {name} averaged the most disk activity."),
                 None => format!("Something was waiting {v:.0}% of the time, but no single app stood out."),
             },
             advice: "Let downloads, updates and file copies finish, then check again.".into(),
-            app: app.map(|a| a.name.clone()),
+            app: app.map(|(name, _)| name.to_string()),
         };
     }
     if let Some((v, _)) = is(|s| s.temp, 95.) {
@@ -525,6 +522,21 @@ mod tests {
         // One-second spike.
         assert_eq!(lag(|s| s.stall.io = Some(60.), 1), Cause::Unknown);
         assert_eq!(diagnose(&[], false).cause, Cause::Unknown);
+    }
+
+    #[test]
+    fn attributes_cpu_to_the_leader_across_the_peak() {
+        let sample = |name: &str, cpu: f32| Sample {
+            cpu: 100.,
+            stall: Stall { cpu: Some(80.), ..Default::default() },
+            apps: vec![AppUse { name: name.into(), cpu, ..Default::default() }],
+            ..Default::default()
+        };
+        let samples = [sample("Compiler", 99.), sample("Compiler", 99.), sample("Terminal", 1.)];
+        let result = diagnose(&samples, false);
+        assert_eq!(result.cause, Cause::Processor);
+        assert_eq!(result.app.as_deref(), Some("Compiler"));
+        assert!(result.detail.contains("averaging 66%"));
     }
 
     #[test]
