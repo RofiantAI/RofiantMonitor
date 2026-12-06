@@ -1,16 +1,18 @@
 mod apps;
 mod monitor;
 mod optimize;
+mod settings;
 
 use gpui::{
     AnyElement, App, Application, AssetSource, Bounds, Context, Div, ElementId, FocusHandle,
     FontWeight, Image, ImageFormat, KeyBinding, KeyDownEvent, MouseButton, Pixels,
     Point, ResizeEdge, SharedString, Size, Stateful, TitlebarOptions, Window, WindowBounds,
-    WindowDecorations, WindowOptions, actions, div, img, prelude::*, px, rgb, rgba,
+    WindowDecorations, WindowOptions, actions, div, img, prelude::*, rgba,
     size, svg, uniform_list,
 };
 use monitor::{Diagnosis, Monitor, Proc, Sample, WINDOW, bytes};
-use std::{borrow::Cow, cmp::Reverse, collections::{HashMap, VecDeque}, sync::Arc, time::Duration};
+use settings::Settings;
+use std::{borrow::Cow, cmp::Reverse, collections::{HashMap, VecDeque}, sync::{Arc, atomic::{AtomicBool, AtomicU32, Ordering::Relaxed}}, time::Duration};
 use sysinfo::Pid;
 
 actions!(rofiant, [Tab, TabPrev]);
@@ -30,7 +32,47 @@ const RED: u32 = 0xdc2828;
 /// The only color outside buttons. It marks trouble, so nothing calm may use it.
 const HOT: u32 = 0xff6f61;
 
+static LIGHT: AtomicBool = AtomicBool::new(false);
+static ZOOM: AtomicU32 = AtomicU32::new(100);
+
+/// Every size in the app goes through here, so the size setting scales all of it.
+fn px(v: f32) -> Pixels {
+    gpui::px(v * ZOOM.load(Relaxed) as f32 / 100.)
+}
+
+/// Every color is written as its dark version. The light theme swaps it here.
+fn rgb(dark: u32) -> gpui::Rgba {
+    gpui::rgb(if LIGHT.load(Relaxed) { light(dark) } else { dark })
+}
+
+fn light(dark: u32) -> u32 {
+    match dark {
+        BG => 0xffffff,
+        SIDEBAR => 0xf0f0f0,
+        CARD => 0xf2f2f2,
+        SECONDARY => 0xe8e8e8,
+        ACCENT => 0xe0e0e0,
+        LINE => 0xe5e5e5,
+        BORDER => 0xdedede,
+        FG => 0x171717,
+        MUTED | RING => 0x666666,
+        HOT => 0xc2321f,
+        // Panels, hovered rows, and the current and hovered sidebar items.
+        0x2b2b2b => 0xf6f6f6,
+        0x363636 => 0xebebeb,
+        0x2a2a2a => 0xe2e2e2,
+        0x1e1e1e => 0xe8e8e8,
+        // Primary button: hover and text. Switches: off track and knob.
+        0xdedede => 0x333333,
+        0x000000 => 0xffffff,
+        0x4a4a4a => 0xc4c4c4,
+        0xd6d6d6 => 0xffffff,
+        other => other,
+    }
+}
+
 const SIDEBAR_W: f32 = 208.;
+const RAIL_W: f32 = 54.;
 const RECHECK_SECS: usize = 10;
 
 // Lucide icons, the set Rofiant desktop uses (ISC license).
@@ -45,6 +87,8 @@ impl AssetSource for Icons {
             "overview" => r#"<path d="M3 12h4l3 8 4-16 3 8h4"/>"#,
             "processes" => r#"<path d="M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01"/>"#,
             "optimize" => r#"<path d="M13 2 3 14h9l-1 8 10-12h-9l1-8z"/>"#,
+            "settings" => r#"<path d="M21 4h-7M10 4H3M21 12h-9M8 12H3M21 20h-5M12 20H3M14 2v4M8 10v4M16 18v4"/>"#,
+            "sidebar" => r#"<rect width="18" height="18" x="3" y="3" rx="2"/><path d="M9 3v18"/>"#,
             "search" => r#"<circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/>"#,
             _ => return Ok(None),
         };
@@ -70,6 +114,7 @@ enum Page {
     Overview,
     Processes,
     Optimize,
+    Settings,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -80,11 +125,23 @@ enum Sort {
     Disk,
 }
 
+impl Sort {
+    fn from_setting(n: usize) -> Self {
+        match n {
+            1 => Self::Memory,
+            2 => Self::Disk,
+            3 => Self::Name,
+            _ => Self::Cpu,
+        }
+    }
+}
+
 #[derive(Clone)]
 enum Confirm {
     End(Proc, bool),
     Trash,
     Thumbnails,
+    Reset,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -101,6 +158,7 @@ struct Rofiant {
     logo: Arc<Image>,
     installed: HashMap<String, apps::App>,
     page: Page,
+    settings: Settings,
     history: VecDeque<Sample>,
     procs: Vec<Proc>,
     shown: Vec<Proc>,
@@ -148,6 +206,7 @@ impl Rofiant {
         })
         .detach();
 
+        let settings = settings::load();
         Self {
             focus,
             search_focus: cx.focus_handle().tab_index(0).tab_stop(true),
@@ -156,13 +215,13 @@ impl Rofiant {
                 include_bytes!("../assets/logo.png").to_vec(),
             )),
             installed: HashMap::new(),
-            page: Page::Overview,
+            page: if settings.start_on_processes { Page::Processes } else { Page::Overview },
             history: VecDeque::new(),
             procs: Vec::new(),
             shown: Vec::new(),
             search: String::new(),
-            sort: Sort::Cpu,
-            descending: true,
+            sort: Sort::from_setting(settings.sort),
+            descending: settings.sort != 3,
             selected: None,
             asked: None,
             diagnosis: None,
@@ -171,6 +230,7 @@ impl Rofiant {
             busy: false,
             confirm: None,
             notice: None,
+            settings,
         }
     }
 
@@ -193,13 +253,26 @@ impl Rofiant {
 
     fn diagnose(&mut self, secs: usize) {
         let all = self.history.make_contiguous();
-        self.diagnosis = Some(monitor::diagnose(&all[all.len().saturating_sub(secs)..]));
+        self.diagnosis = Some(monitor::diagnose(&all[all.len().saturating_sub(secs)..], self.settings.fahrenheit));
     }
 
     fn go(&mut self, page: Page, cx: &mut Context<Self>) {
         self.page = page;
         if page == Page::Optimize {
             self.work(|| Ok(()), cx);
+        }
+        cx.notify();
+    }
+
+    fn change(&mut self, edit: impl FnOnce(&mut Settings), cx: &mut Context<Self>) {
+        let sort = self.settings.sort;
+        edit(&mut self.settings);
+        if self.settings.sort != sort {
+            self.sort = Sort::from_setting(self.settings.sort);
+            self.descending = self.sort != Sort::Name;
+        }
+        if let Err(e) = settings::save(&self.settings) {
+            self.notice = Some(e.into());
         }
         cx.notify();
     }
@@ -253,6 +326,7 @@ impl Rofiant {
                 Err(e) => self.notice = Some(e.into()),
             },
             Some(Confirm::Trash) => self.work(optimize::empty_trash, cx),
+            Some(Confirm::Reset) => self.change(|s| *s = Settings::default(), cx),
             Some(Confirm::Thumbnails) => self.work(optimize::clear_thumbnails, cx),
             None => {}
         }
@@ -308,7 +382,18 @@ impl Rofiant {
         drag_area("titlebar")
             .px(px(8.))
             .gap(px(4.))
-            .justify_end()
+            .child(
+                control("sidebar", SECONDARY)
+                    .debug_selector(|| "sidebar".into())
+                    .border_1()
+                    .border_color(rgba(0))
+                    .when(self.confirm.is_none(), |d| d.tab_index(0).focus(|s| s.border_color(rgb(RING))))
+                    .tooltip(tip(if self.settings.sidebar_open { "Close sidebar" } else { "Open sidebar" }))
+                    .on_click(cx.listener(|t, _, _, cx| {
+                        t.change(|s| s.sidebar_open = !s.sidebar_open, cx)
+                    })),
+            )
+            .child(div().flex_1())
             .child(control("minimize", SECONDARY).on_click(|_, w, _| w.minimize_window()))
             .child(control("maximize", SECONDARY).on_click(|_, w, _| w.zoom_window()))
             .child(
@@ -317,6 +402,7 @@ impl Rofiant {
     }
 
     fn sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let open = self.settings.sidebar_open;
         let item = |page: Page, name: &'static str, label: &'static str| {
             let on = self.page == page;
             div()
@@ -340,11 +426,11 @@ impl Rofiant {
                     d.tab_index(0).focus(|s| s.border_color(rgb(RING)))
                 })
                 .child(icon(name, 16., if on { FG } else { MUTED }))
-                .child(label)
+                .map(|d| if open { d.child(label) } else { d.tooltip(tip(label)) })
                 .on_click(cx.listener(move |t, _, _, cx| t.go(page, cx)))
         };
         div()
-            .w(px(SIDEBAR_W))
+            .w(px(if open { SIDEBAR_W } else { RAIL_W }))
             .h_full()
             .flex_none()
             .flex()
@@ -353,17 +439,19 @@ impl Rofiant {
             .px(px(8.))
             .child(
                 drag_area("brand")
-                    .px(px(10.))
+                    .px(px(8.))
                     .mb(px(8.))
                     .gap(px(10.))
                     .child(img(self.logo.clone()).size(px(22.)))
-                    .child(
-                        div().text_size(px(14.)).font_weight(FontWeight::SEMIBOLD).child("Rofiant"),
-                    ),
+                    .when(open, |d| {
+                        d.child(div().text_size(px(14.)).font_weight(FontWeight::SEMIBOLD).child("Rofiant"))
+                    }),
             )
             .child(item(Page::Overview, "overview", "Overview"))
             .child(item(Page::Processes, "processes", "Processes"))
             .child(item(Page::Optimize, "optimize", "Optimize"))
+            .child(div().flex_1())
+            .child(item(Page::Settings, "settings", "Settings").mb(px(8.)))
     }
 
     fn overview(&mut self, cx: &mut Context<Self>) -> AnyElement {
@@ -380,7 +468,7 @@ impl Rofiant {
             _ => {
                 use monitor::Cause::*;
                 let recent: Vec<Sample> = self.history.iter().rev().take(5).rev().cloned().collect();
-                let status = match monitor::diagnose(&recent).cause {
+                let status = match monitor::diagnose(&recent, self.settings.fahrenheit).cause {
                     _ if !ready => "Getting to know your PC",
                     Unknown => "Running smoothly",
                     OneApp | Gpu => "Working hard",
@@ -436,7 +524,7 @@ impl Rofiant {
             }
         }
 
-        let apps = monitor::heaviest(&self.procs, now.mem_total, 5);
+        let apps = monitor::heaviest(&self.procs, now.mem_total, self.settings.overview_apps.clamp(1, 10));
         let rows: Vec<_> = apps
             .into_iter()
             .enumerate()
@@ -497,7 +585,14 @@ impl Rofiant {
             })
             .collect();
 
-        let heat = |t: Option<f32>| t.map_or(String::new(), |t| format!(", {t:.0}°C"));
+        let heat = |t: Option<f32>| t.map_or(String::new(), |t| format!(", {}", monitor::degrees(t, self.settings.fahrenheit)));
+        let filled = |used: u64, total: u64| {
+            if self.settings.memory_percent {
+                format!("{:.0}%", used as f64 / total.max(1) as f64 * 100.)
+            } else {
+                format!("{} of {}", bytes(used), bytes(total))
+            }
+        };
         // The same limits the diagnosis uses.
         let mut meters = vec![
             meter(
@@ -508,20 +603,20 @@ impl Rofiant {
             ),
             meter(
                 "Memory",
-                format!("{} of {}", bytes(now.mem_used), bytes(now.mem_total)),
+                filled(now.mem_used, now.mem_total),
                 now.mem_used as f32 / now.mem_total.max(1) as f32,
                 now.stall.mem.is_some_and(|v| v >= 10.),
             ),
         ];
-        if let Some(g) = now.gpu {
-            let filled = g.mem_used as f32 / g.mem_total.max(1) as f32;
+        if let Some(g) = now.gpu.filter(|_| self.settings.show_graphics) {
+            let share = g.mem_used as f32 / g.mem_total.max(1) as f32;
             // A fully used card is how games should run, so usage alone is never marked.
             meters.push(meter("Graphics", format!("{:.0}%{}", g.busy, heat(g.temp)), g.busy / 100., false));
             meters.push(meter(
                 "Graphics memory",
-                format!("{} of {}", bytes(g.mem_used), bytes(g.mem_total)),
-                filled,
-                filled >= 0.95,
+                filled(g.mem_used, g.mem_total),
+                share,
+                share >= 0.95,
             ));
         }
         // Disks have no fixed top speed, so the bar compares with the busiest second lately.
@@ -606,6 +701,7 @@ impl Rofiant {
         let mut v: Vec<Proc> = self
             .procs
             .iter()
+            .filter(|p| p.mine || !self.settings.hide_system)
             .filter(|p| p.name.to_lowercase().contains(&q) || p.pid.to_string() == q)
             .cloned()
             .collect();
@@ -701,7 +797,11 @@ impl Rofiant {
                         );
                         match chosen {
                             Some(p) => b.on_click(cx.listener(move |t, _, window, cx| {
-                                t.ask(Confirm::End(p.clone(), force), window, cx)
+                                t.ask(Confirm::End(p.clone(), force), window, cx);
+                                // Force closing always loses work, so it always asks.
+                                if !force && !t.settings.confirm_end {
+                                    t.confirmed(cx);
+                                }
                             })),
                             None => b.opacity(0.5),
                         }
@@ -744,13 +844,16 @@ impl Rofiant {
                                         .flex()
                                         .items_center()
                                         .justify_end()
-                                        .bg(rgba(0xffffff00 | shade))
+                                        .when(t.settings.shade, |d| {
+                                            let tint = if LIGHT.load(Relaxed) { 0 } else { 0xffffff00 };
+                                            d.bg(rgba(tint | shade))
+                                        })
                                         .when(idle, |d| d.text_color(rgb(MUTED)))
                                 };
                                 div()
                                     .id(i)
                                     .w_full()
-                                    .h(px(34.))
+                                    .h(px(if t.settings.compact { 26. } else { 34. }))
                                     .pl(px(28.))
                                     .pr(px(18.))
                                     .flex()
@@ -770,12 +873,14 @@ impl Rofiant {
                                             .flex()
                                             .gap(px(8.))
                                             .child(div().truncate().font_weight(FontWeight::MEDIUM).child(p.name))
-                                            .child(
-                                                div()
-                                                    .flex_none()
-                                                    .text_color(rgb(MUTED))
-                                                    .child(p.pid.to_string()),
-                                            ),
+                                            .when(t.settings.show_pid, |d| {
+                                                d.child(
+                                                    div()
+                                                        .flex_none()
+                                                        .text_color(rgb(MUTED))
+                                                        .child(p.pid.to_string()),
+                                                )
+                                            }),
                                     )
                                     .child(cell(p.cpu / 100., p.cpu < 0.05).child(format!("{:.1}%", p.cpu)))
                                     .child(cell(p.mem as f32 / total, false).child(bytes(p.mem)))
@@ -883,6 +988,124 @@ impl Rofiant {
             .into_any_element()
     }
 
+    fn settings_page(&self, cx: &mut Context<Self>) -> AnyElement {
+        let s = &self.settings;
+        let choice = |options: &[(&'static str, usize)], now: usize, set: fn(&mut Settings, usize)| {
+            div().flex().flex_none().gap(px(4.)).p(px(4.)).rounded(px(12.)).bg(rgb(SECONDARY)).children(
+                options.iter().map(|&(label, value)| {
+                    self.button(label, label, if value == now { Kind::Primary } else { Kind::Ghost })
+                        .on_click(cx.listener(move |t, _, _, cx| t.change(|s| set(s, value), cx)))
+                }),
+            )
+        };
+        let toggle = |id: &'static str, on: bool, set: fn(&mut Settings, bool)| {
+            switch(id, on, self.confirm.is_none())
+                .debug_selector(move || id.into())
+                .on_click(cx.listener(move |t, _, _, cx| t.change(|s| set(s, !on), cx)))
+        };
+        let group = |rows: Vec<Div>| {
+            card().children(rows.into_iter().enumerate().map(|(i, r)| {
+                r.when(i > 0, |d| d.border_t_1().border_color(rgb(BORDER)))
+            }))
+        };
+
+        page()
+            .child(section("Appearance"))
+            .child(group(vec![
+                row(
+                    "Theme",
+                    "Match system follows your desktop",
+                    choice(&[("Dark", 0), ("Light", 1), ("Match system", 2)], s.theme, |s, v| s.theme = v),
+                ),
+                row(
+                    "Size",
+                    "Makes everything in Rofiant bigger or smaller",
+                    choice(&[("Small", 0), ("Normal", 1), ("Large", 2), ("Huge", 3)], s.size, |s, v| s.size = v),
+                ),
+                row(
+                    "Temperature",
+                    "How heat is shown",
+                    choice(&[("°C", 0), ("°F", 1)], s.fahrenheit as usize, |s, v| s.fahrenheit = v == 1),
+                ),
+                row(
+                    "Start page",
+                    "What you see when Rofiant opens",
+                    choice(&[("Show Overview", 0), ("Show Processes", 1)], s.start_on_processes as usize, |s, v| {
+                        s.start_on_processes = v == 1
+                    }),
+                ),
+            ]))
+            .child(section("On Overview"))
+            .child(group(vec![
+                row(
+                    "Apps listed",
+                    "How many of the heaviest apps to show",
+                    choice(&[("3", 3), ("5", 5), ("10", 10)], s.overview_apps, |s, v| s.overview_apps = v),
+                ),
+                row(
+                    "Memory",
+                    "How memory use is shown",
+                    choice(&[("Amount", 0), ("Percent", 1)], s.memory_percent as usize, |s, v| {
+                        s.memory_percent = v == 1
+                    }),
+                ),
+                row(
+                    "Graphics card",
+                    "Show it with the rest of your PC, if supported",
+                    toggle("show-graphics", s.show_graphics, |s, v| s.show_graphics = v),
+                ),
+            ]))
+            .child(section("On Processes"))
+            .child(group(vec![
+                row(
+                    "Sort by",
+                    "What comes first in the list",
+                    choice(&[("Processor", 0), ("Memory", 1), ("Disk", 2), ("Name", 3)], s.sort, |s, v| s.sort = v),
+                ),
+                row(
+                    "Hide system processes",
+                    "Only list what you started",
+                    toggle("hide-system", s.hide_system, |s, v| s.hide_system = v),
+                ),
+                row(
+                    "Process numbers",
+                    "Show the ID next to each name",
+                    toggle("show-pid", s.show_pid, |s, v| s.show_pid = v),
+                ),
+                row(
+                    "Shade heavy use",
+                    "Highlight what's using the most",
+                    toggle("shade", s.shade, |s, v| s.shade = v),
+                ),
+                row(
+                    "Compact list",
+                    "Fit more on screen",
+                    toggle("compact", s.compact, |s, v| s.compact = v),
+                ),
+                row(
+                    "Ask before ending a process",
+                    "Force closing always asks",
+                    toggle("confirm-end", s.confirm_end, |s, v| s.confirm_end = v),
+                ),
+            ]))
+            .child(section("About"))
+            .child(group(vec![
+                row(
+                    "Rofiant Monitor",
+                    concat!("Version ", env!("CARGO_PKG_VERSION")),
+                    self.button("github", "View on GitHub", Kind::Outline)
+                        .on_click(|_, _, cx| cx.open_url(env!("CARGO_PKG_REPOSITORY"))),
+                ),
+                row(
+                    "Reset all settings",
+                    "Go back to how everything started",
+                    self.button("reset", "Reset", Kind::Outline)
+                        .on_click(cx.listener(|t, _, window, cx| t.ask(Confirm::Reset, window, cx))),
+                ),
+            ]))
+            .into_any_element()
+    }
+
     fn dialog(&self, what: &Confirm, cx: &mut Context<Self>) -> impl IntoElement {
         let (title, detail, yes) = match what {
             Confirm::End(p, false) => (
@@ -899,6 +1122,11 @@ impl Rofiant {
                 "Empty the trash?".into(),
                 "This permanently deletes everything in it, including trash on connected drives.",
                 "Empty trash",
+            ),
+            Confirm::Reset => (
+                "Reset all settings?".into(),
+                "Everything on this page goes back to how it started.",
+                "Reset settings",
             ),
             Confirm::Thumbnails => (
                 "Clear picture previews?".into(),
@@ -1035,6 +1263,26 @@ fn meter(label: &'static str, value: String, share: f32, hot: bool) -> impl Into
         )
 }
 
+struct Tip(&'static str);
+
+impl Render for Tip {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px(px(8.))
+            .py(px(4.))
+            .rounded(px(6.))
+            .bg(rgb(ACCENT))
+            .text_color(rgb(FG))
+            .text_size(px(12.))
+            .font_family("Inter")
+            .child(self.0)
+    }
+}
+
+fn tip(text: &'static str) -> impl Fn(&mut Window, &mut App) -> gpui::AnyView {
+    move |_, cx| cx.new(|_| Tip(text)).into()
+}
+
 fn drag_area(id: &'static str) -> Stateful<Div> {
     div()
         .id(id)
@@ -1088,10 +1336,20 @@ fn resize_edge(p: Point<Pixels>, s: Size<Pixels>) -> Option<ResizeEdge> {
 
 impl Render for Rofiant {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        LIGHT.store(
+            match self.settings.theme {
+                0 => false,
+                1 => true,
+                _ => matches!(window.appearance(), gpui::WindowAppearance::Light | gpui::WindowAppearance::VibrantLight),
+            },
+            Relaxed,
+        );
+        ZOOM.store([90, 100, 115, 130].get(self.settings.size).copied().unwrap_or(100), Relaxed);
         let body = match self.page {
             Page::Overview => self.overview(cx),
             Page::Processes => self.processes(window, cx),
             Page::Optimize => self.optimize(cx),
+            Page::Settings => self.settings_page(cx),
         };
         div()
             .id("root")
@@ -1183,11 +1441,11 @@ fn main() {
             KeyBinding::new("shift-tab", TabPrev, None),
         ]);
         cx.on_window_closed(|cx| cx.quit()).detach();
-        let bounds = Bounds::centered(None, size(px(1080.), px(720.)), cx);
+        let bounds = Bounds::centered(None, size(gpui::px(1080.), gpui::px(720.)), cx);
         cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
-                window_min_size: Some(size(px(900.), px(600.))),
+                window_min_size: Some(size(gpui::px(900.), gpui::px(600.))),
                 window_decorations: Some(WindowDecorations::Client),
                 app_id: Some("ca.rofiant.performance".into()),
                 titlebar: Some(TitlebarOptions { title: Some("Rofiant".into()), ..Default::default() }),
@@ -1278,6 +1536,28 @@ mod tests {
         click(cx, "Overview");
         click(cx, "app-0");
         assert!(app.read_with(cx, |t, _| t.page == Page::Processes && !t.shown.is_empty()));
+        click(cx, "Overview");
+
+        click(cx, "Settings");
+        click(cx, "°F");
+        click(cx, "Light");
+        assert!(LIGHT.load(Relaxed));
+        click(cx, "Huge");
+        assert_eq!(ZOOM.load(Relaxed), 130);
+        click(cx, "Normal");
+        click(cx, "show-graphics");
+        click(cx, "sidebar");
+        let saved = settings::load();
+        assert!(saved.fahrenheit && !saved.sidebar_open && !saved.show_graphics, "settings are saved");
+        app.update_in(cx, |t, window, cx| t.ask(Confirm::Reset, window, cx));
+        click(cx, "confirm");
+        assert_eq!(settings::load(), Settings::default());
+        click(cx, "sidebar");
+        // Pages stay reachable from the closed sidebar.
+        click(cx, "Overview");
+        assert!(app.read_with(cx, |t, _| t.page == Page::Overview));
+        click(cx, "sidebar");
+        assert!(app.read_with(cx, |t, _| t.settings.sidebar_open));
         click(cx, "Overview");
 
         cx.simulate_keystrokes("tab");

@@ -1,0 +1,79 @@
+use std::{fs, io, path::PathBuf};
+
+macro_rules! settings {
+    ($($key:ident: $kind:ty = $default:expr,)*) => {
+        #[derive(Clone, Debug, PartialEq)]
+        pub struct Settings { $(pub $key: $kind,)* }
+
+        impl Default for Settings {
+            fn default() -> Self { Self { $($key: $default,)* } }
+        }
+
+        /// Anything missing or unreadable keeps its default.
+        fn parse(text: &str) -> Settings {
+            let mut s = Settings::default();
+            for (key, value) in text.lines().filter_map(|l| l.split_once('=')) {
+                match key.trim() {
+                    $(stringify!($key) => if let Ok(v) = value.trim().parse() { s.$key = v },)*
+                    _ => {}
+                }
+            }
+            s
+        }
+
+        fn format(s: &Settings) -> String {
+            [$(format!("{}={}\n", stringify!($key), s.$key),)*].concat()
+        }
+    };
+}
+
+// Numbers are the position of the chosen option on the Settings page.
+settings! {
+    sidebar_open: bool = true,
+    theme: usize = 0,
+    size: usize = 1,
+    start_on_processes: bool = false,
+    fahrenheit: bool = false,
+    overview_apps: usize = 5,
+    memory_percent: bool = false,
+    show_graphics: bool = true,
+    sort: usize = 0,
+    hide_system: bool = false,
+    show_pid: bool = true,
+    shade: bool = true,
+    compact: bool = false,
+    confirm_end: bool = true,
+}
+
+fn path() -> Option<PathBuf> {
+    if cfg!(test) {
+        // Tests must not change the developer's own settings.
+        return Some(std::env::temp_dir().join(format!("rofiant-test-{}", std::process::id())).join("settings"));
+    }
+    Some(crate::optimize::xdg("XDG_CONFIG_HOME", ".config")?.join("rofiant-monitor/settings"))
+}
+
+pub fn load() -> Settings {
+    path().and_then(|p| fs::read_to_string(p).ok()).map_or_else(Settings::default, |t| parse(&t))
+}
+
+pub fn save(s: &Settings) -> Result<(), String> {
+    let write = || -> io::Result<()> {
+        let path = path().ok_or(io::ErrorKind::NotFound)?;
+        fs::create_dir_all(path.parent().ok_or(io::ErrorKind::NotFound)?)?;
+        fs::write(path, format(s))
+    };
+    write().map_err(|e| format!("Couldn't save your settings: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_round_trip() {
+        let s = Settings { sidebar_open: false, fahrenheit: true, overview_apps: 10, ..Default::default() };
+        assert_eq!(parse(&format(&s)), s);
+        assert_eq!(parse("junk\nfahrenheit=maybe\nsize=-1\n"), Settings::default());
+    }
+}

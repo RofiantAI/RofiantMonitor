@@ -1,4 +1,4 @@
-use std::{collections::HashMap, fs, path::Path, time::Instant};
+use std::{collections::HashMap, fs, os::unix::fs::MetadataExt, path::Path, time::Instant};
 use sysinfo::{Components, Pid, ProcessRefreshKind, ProcessesToUpdate, Signal, System, UpdateKind};
 
 pub const WINDOW: usize = 60;
@@ -13,6 +13,8 @@ pub struct Proc {
     pub mem: u64,
     /// Bytes per second.
     pub io: u64,
+    /// Started by this user rather than the system.
+    pub mine: bool,
 }
 
 #[derive(Clone, Default)]
@@ -88,6 +90,8 @@ impl Monitor {
         let secs = self.last.elapsed().as_secs_f64().max(0.05);
         self.last = Instant::now();
 
+        let owner = |pid: &str| fs::metadata(format!("/proc/{pid}")).ok().map(|m| m.uid());
+        let me = owner("self");
         let cores = self.sys.cpus().len().max(1) as f32;
         let procs: Vec<Proc> = self
             .sys
@@ -104,6 +108,7 @@ impl Monitor {
                     cpu: (p.cpu_usage() / cores).min(100.),
                     mem: p.memory().saturating_sub(shared_memory(p.pid())),
                     io: ((d.read_bytes + d.written_bytes) as f64 / secs) as u64,
+                    mine: owner(&p.pid().to_string()) == me,
                 }
             })
             .collect();
@@ -330,7 +335,11 @@ fn leader(s: &Sample, key: impl Fn(&AppUse) -> f64) -> Option<&AppUse> {
     s.apps.iter().max_by(|a, b| key(a).total_cmp(&key(b)))
 }
 
-pub fn diagnose(samples: &[Sample]) -> Diagnosis {
+pub fn degrees(celsius: f32, fahrenheit: bool) -> String {
+    if fahrenheit { format!("{:.0}°F", celsius * 1.8 + 32.) } else { format!("{celsius:.0}°C") }
+}
+
+pub fn diagnose(samples: &[Sample], fahrenheit: bool) -> Diagnosis {
     let is = |f: fn(&Sample) -> Option<f32>, limit: f32| peak(samples, f).filter(|p| p.0 >= limit);
 
     // Memory first: running out of it also makes the disk and processor look busy.
@@ -382,7 +391,7 @@ pub fn diagnose(samples: &[Sample]) -> Diagnosis {
         return Diagnosis {
             cause: Cause::Heat,
             title: "Your processor was very hot".into(),
-            detail: format!("It reached {v:.0}°C. Processors may slow themselves down at that heat."),
+            detail: format!("It reached {}. Processors may slow themselves down at that heat.", degrees(v, fahrenheit)),
             advice: "Check that the vents are clear and the fans are spinning.".into(),
             app: None,
         };
@@ -474,7 +483,7 @@ mod tests {
     fn lag(change: fn(&mut Sample), secs: usize) -> Cause {
         let mut v = vec![calm(); 30];
         v[10..10 + secs].iter_mut().for_each(change);
-        diagnose(&v).cause
+        diagnose(&v, false).cause
     }
 
     #[test]
@@ -488,7 +497,7 @@ mod tests {
         let with_gpu = |g| {
             let mut v = vec![calm(); 30];
             v[10..15].iter_mut().for_each(|s| s.gpu = g);
-            diagnose(&v).cause
+            diagnose(&v, false).cause
         };
         assert_eq!(with_gpu(gpu(50., 50)), Cause::Unknown);
         assert_eq!(with_gpu(gpu(99., 50)), Cause::Gpu);
@@ -502,12 +511,12 @@ mod tests {
         assert_eq!(lag(|s| (s.cpu, s.stall.cpu) = (99., Some(0.)), 5), Cause::Unknown);
         // One-second spike.
         assert_eq!(lag(|s| s.stall.io = Some(60.), 1), Cause::Unknown);
-        assert_eq!(diagnose(&[]).cause, Cause::Unknown);
+        assert_eq!(diagnose(&[], false).cause, Cause::Unknown);
     }
 
     #[test]
     fn heaviest_adds_up_an_apps_processes() {
-        let p = |name: &str, mem| Proc { pid: Pid::from_u32(1), start: 0, name: name.into(), cpu: 0., mem, io: 0 };
+        let p = |name: &str, mem| Proc { pid: Pid::from_u32(1), start: 0, name: name.into(), cpu: 0., mem, io: 0, mine: true };
         let top = heaviest(&[p("one", 50), p("tabs", 30), p("tabs", 30), p("tiny", 1)], 100, 2);
         assert_eq!(top.iter().map(|a| (a.name.as_str(), a.mem)).collect::<Vec<_>>(), [("tabs", 60), ("one", 50)]);
     }
@@ -526,7 +535,7 @@ mod tests {
         let mut sys = System::new();
         sys.refresh_processes_specifics(ProcessesToUpdate::Some(&[pid]), true, ProcessRefreshKind::nothing());
         let start = sys.process(pid).unwrap().start_time();
-        let mut p = Proc { pid, start: start + 100, name: "sleep".into(), cpu: 0., mem: 0, io: 0 };
+        let mut p = Proc { pid, start: start + 100, name: "sleep".into(), cpu: 0., mem: 0, io: 0, mine: true };
         assert!(end_process(&p, false).is_err(), "reused pid must be refused");
         assert!(child.try_wait().unwrap().is_none());
         p.start = start;
