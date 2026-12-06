@@ -48,6 +48,8 @@ settings! {
     notify_desktop: bool = true,
     auto_update_check: bool = true,
     game_mode: bool = true,
+    // Names of checks that don't count, separated by commas.
+    ignored: String = String::new(),
 }
 
 fn path() -> Option<PathBuf> {
@@ -87,7 +89,7 @@ mod tests {
 
     #[test]
     fn settings_round_trip() {
-        let s = Settings { sidebar_open: false, fahrenheit: true, overview_apps: 10, ..Default::default() };
+        let s = Settings { sidebar_open: false, fahrenheit: true, overview_apps: 10, ignored: "Restart,Swap space".into(), ..Default::default() };
         assert_eq!(parse(&format(&s)), s);
         assert_eq!(parse("junk\nfahrenheit=maybe\nsize=-1\n"), Settings::default());
     }

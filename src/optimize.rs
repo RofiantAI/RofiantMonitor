@@ -21,6 +21,31 @@ pub struct Check {
     pub command: Option<&'static str>,
 }
 
+impl Check {
+    /// What this takes off the score: more for what slows a PC down more.
+    pub fn points(&self) -> u32 {
+        match self.name {
+            "Disk space" => 25,
+            "Processor speed" | "Power mode" => 20,
+            "Memory speed" | "Graphics card slot" | "Swap space" => 15,
+            "Screen speed" | "SSD upkeep" | "Restart" => 10,
+            _ => 5,
+        }
+    }
+}
+
+/// Out of 100, and what that means.
+pub fn score(problems: &[&Check]) -> (u32, &'static str) {
+    let score = 100u32.saturating_sub(problems.iter().map(|c| c.points()).sum());
+    let word = match score {
+        90.. => "Great",
+        70.. => "Good",
+        50.. => "Could be better",
+        _ => "Needs work",
+    };
+    (score, word)
+}
+
 #[derive(Clone)]
 pub struct Startup {
     pub name: String,
@@ -594,6 +619,17 @@ mod tests {
         drop(hold);
         wait();
         assert_eq!(mode(), before);
+    }
+
+    #[test]
+    fn scores_problems() {
+        let check = |name| Check { name, good: false, detail: String::new(), command: None };
+        let (bar, disk, power) = (check("Resizable BAR"), check("Disk space"), check("Power mode"));
+        assert_eq!(score(&[]), (100, "Great"));
+        assert_eq!(score(&[&bar]), (95, "Great"));
+        assert_eq!(score(&[&bar, &disk]), (70, "Good"));
+        assert_eq!(score(&[&disk, &power]), (55, "Could be better"));
+        assert_eq!(score(&[&disk; 9]).0, 0);
     }
 
     #[test]

@@ -36,7 +36,7 @@ Try the fix, click **I tried that**, and Rofiant checks again.
 
 | Page | What you can do |
 |---|---|
-| **Overview** | See how your PC is doing, which apps are using the most, and why it lagged |
+| **Overview** | Get a score for your PC, and see how it's doing, which apps are using the most, and why it lagged |
 | **Processes** | Search, sort, pause and end what's running |
 | **History** | Look back at slowdowns Rofiant noticed by itself, and which app was using the most. It can notify you about them too. |
 | **Optimize** | Check for settings slowing your PC down (like memory, screen and processor speed), change the power mode, switch to the fastest one while you play games, see what delays startup, and choose which apps open at login |

@@ -38,6 +38,8 @@ const RING: u32 = 0xbfbfbf;
 const RED: u32 = 0xdc2828;
 /// The logo's color, for the main button and whatever is selected or switched on.
 const BRAND: u32 = 0xff6f61;
+/// A good score.
+const GREEN: u32 = 0x62d08a;
 /// Marks trouble, so nothing calm may use it.
 const HOT: u32 = 0xffb547;
 
@@ -72,6 +74,7 @@ fn light(dark: u32) -> u32 {
         FG => 0x171717,
         MUTED | RING => 0x666666,
         HOT => 0x8f5600,
+        GREEN => 0x1f8a4c,
         // Panels, hovered rows, and the current and hovered sidebar items.
         0x2b2b2b => 0xf6f6f6,
         0x363636 => 0xebebeb,
@@ -806,7 +809,7 @@ impl Rofiant {
 
     fn sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let open = self.settings.sidebar_open;
-        let problems = self.opt.as_ref().map_or(0, |o| o.checks.iter().filter(|c| !c.good).count());
+        let problems = self.problems().len();
         let item = |page: Page, name: &'static str, label: &'static str| {
             let on = self.page == page;
             div()
@@ -900,6 +903,59 @@ impl Rofiant {
             .child(div().flex_1())
             .child(item(Page::Settings, "settings", "Settings"))
             .child(item(Page::About, "about", "About").mb(px(8.)))
+    }
+
+    /// What the checkup found, apart from what's ignored.
+    fn problems(&self) -> Vec<&optimize::Check> {
+        let checks = self.opt.as_ref().map(|o| &o.checks);
+        checks.into_iter().flatten().filter(|c| !c.good && !self.ignored(c.name)).collect()
+    }
+
+    fn ignored(&self, name: &str) -> bool {
+        self.settings.ignored.split(',').any(|n| n == name)
+    }
+
+    fn score_face(&self) -> Div {
+        let problems = self.problems();
+        let (score, word) = optimize::score(&problems);
+        let known = self.opt.is_some();
+        let detail = match problems[..] {
+            _ if !known => "Looking for what could be better".to_string(),
+            [] => "Nothing to improve".into(),
+            [one] => format!("1 thing to improve: {}", one.name),
+            _ => format!("{} things to improve", problems.len()),
+        };
+        let color = if score >= 70 { GREEN } else { HOT };
+        card()
+            .flex_row()
+            .items_center()
+            .gap(px(20.))
+            .child(
+                div()
+                    .relative()
+                    .size(px(96.))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(ring(if known { score as f32 / 100. } else { 0. }, color).absolute().inset_0())
+                    .when(known, |d| {
+                        d.text_size(px(32.)).font_weight(FontWeight::SEMIBOLD).child(score.to_string())
+                    }),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(div().text_size(px(13.)).text_color(rgb(MUTED)).child("PC score"))
+                    .child(
+                        div()
+                            .text_size(px(20.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(if known { word } else { "Checking" }),
+                    )
+                    .child(div().mt(px(4.)).text_size(px(13.)).text_color(rgb(MUTED)).child(detail)),
+            )
     }
 
     fn app_name(&self, program: &str) -> String {
@@ -1129,15 +1185,13 @@ impl Rofiant {
             .map(|e| item(history::title(e.cause).unwrap_or_default().into(), history::when(e.time, clock), MUTED))
             .collect();
         let checks = self.opt.as_ref().map(|o| &o.checks);
-        let problems: Vec<_> = checks
+        let problems: Vec<_> = self
+            .problems()
             .into_iter()
-            .flatten()
-            .filter(|c| !c.good)
             .take(3)
             .map(|c| item(c.name.into(), "Needs a look".into(), HOT))
             .collect();
 
-        // With an answer on show there are more buttons, so they get their own line.
         let answered = self.diagnosis.is_some() && self.recheck.is_none();
         let trouble = matches!(title.as_str(), "Under strain")
             || self.diagnosis.as_ref().is_some_and(|d| answered && d.cause != monitor::Cause::Unknown);
@@ -1148,28 +1202,48 @@ impl Rofiant {
         page()
             .gap(px(16.))
             .child(
-                card()
-                    .p(px(24.))
-                    .gap(px(20.))
-                    .map(|d| if answered { d } else { d.flex_row().items_center() })
+                div()
+                    .flex_none()
+                    .flex()
+                    .gap(px(16.))
                     .child(
-                        div()
+                        card()
                             .flex_1()
                             .min_w_0()
+                            .p(px(24.))
+                            .gap(px(20.))
                             .child(
                                 div()
-                                    .text_size(px(28.))
-                                    .line_height(px(34.))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .when(trouble, |d| d.text_color(rgb(HOT)))
-                                    .child(title),
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .text_size(px(28.))
+                                            .line_height(px(34.))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .when(trouble, |d| d.text_color(rgb(HOT)))
+                                            .child(title),
+                                    )
+                                    .child(div().mt(px(6.)).max_w(px(560.)).text_size(px(14.)).text_color(rgb(MUTED)).child(detail))
+                                    .when(!advice.is_empty(), |d| {
+                                        d.child(div().mt(px(4.)).max_w(px(560.)).text_size(px(14.)).child(advice))
+                                    }),
                             )
-                            .child(div().mt(px(6.)).max_w(px(560.)).text_size(px(14.)).text_color(rgb(MUTED)).child(detail))
-                            .when(!advice.is_empty(), |d| {
-                                d.child(div().mt(px(4.)).max_w(px(560.)).text_size(px(14.)).child(advice))
-                            }),
+                            .child(actions),
                     )
-                    .child(actions),
+                    .child(
+                        self.score_face()
+                            .id("score")
+                            .debug_selector(|| "score".into())
+                            .w(px(320.))
+                            .p(px(24.))
+                            .border_1()
+                            .border_color(rgba(0))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(rgb(0x363636)))
+                            .when(self.confirm.is_none(), |d| d.tab_index(0).focus(|s| focus_ring(s, RING)))
+                            .on_click(cx.listener(|t, _, _, cx| t.go(Page::Optimize, cx))),
+                    ),
             )
             .child(
                 div()
@@ -1796,28 +1870,42 @@ impl Rofiant {
         };
         let mut out = page();
 
-        let summary = match o.checks.iter().filter(|c| !c.good).count() {
-            0 => "Checkup: all good".to_string(),
-            1 => "Checkup: 1 thing to look at".into(),
-            n => format!("Checkup: {n} things to look at"),
-        };
-        out = out.child(section(summary)).child(card().children(o.checks.into_iter().enumerate().map(
-            |(i, c)| {
-                let control = match (c.good, c.command) {
-                    (true, _) => div().text_size(px(13.)).text_color(rgb(MUTED)).child("Good").into_any_element(),
-                    (_, None) => div().text_size(px(13.)).text_color(rgb(HOT)).child("Needs a look").into_any_element(),
-                    (_, Some(command)) => self
-                        .button(("fix", i), "Copy fix", Kind::Outline)
-                        .on_click(cx.listener(move |t, _, _, cx| {
+        out = out.child(self.score_face().p(px(24.)));
+        out = out.child(section("Checkup")).child(card().children(o.checks.into_iter().enumerate().map(|(i, c)| {
+            let note = |text: String, color: u32| div().text_size(px(13.)).text_color(rgb(color)).child(text);
+            let ignored = self.ignored(c.name);
+            let control = div().flex().flex_none().items_center().gap(px(8.)).map(|d| {
+                if c.good {
+                    return d.child(note("Good".into(), MUTED));
+                }
+                let name = c.name;
+                let label = if ignored { "Count it" } else { "Ignore" };
+                let ignore = self.button(("ignore", i), label, Kind::Ghost).on_click(cx.listener(move |t, _, _, cx| {
+                    t.change(
+                        |s| {
+                            let mut names: Vec<&str> =
+                                s.ignored.split(',').filter(|n| !n.is_empty() && *n != name).collect();
+                            if !ignored {
+                                names.push(name);
+                            }
+                            s.ignored = names.join(",");
+                        },
+                        cx,
+                    )
+                }));
+                let lost = if ignored { "Ignored".into() } else { format!("-{} points", c.points()) };
+                d.child(note(lost, if ignored { MUTED } else { HOT }))
+                    .children(c.command.filter(|_| !ignored).map(|command| {
+                        self.button(("fix", i), "Copy fix", Kind::Outline).on_click(cx.listener(move |t, _, _, cx| {
                             cx.write_to_clipboard(gpui::ClipboardItem::new_string(command.into()));
                             t.notice = Some(format!("Copied. Paste this in a terminal: {command}").into());
                             cx.notify();
                         }))
-                        .into_any_element(),
-                };
-                row(c.name, c.detail, control).when(i > 0, |d| d.border_t_1().border_color(rgb(BORDER)))
-            },
-        )));
+                    }))
+                    .child(ignore)
+            });
+            row(c.name, c.detail, control).when(i > 0, |d| d.border_t_1().border_color(rgb(BORDER)))
+        })));
 
         if !o.modes.is_empty() {
             let mut seg = div().flex().flex_none().gap(px(4.)).p(px(4.)).rounded(px(12.)).bg(rgb(SECONDARY));
@@ -2724,6 +2812,33 @@ fn meter(label: &'static str, value: String, share: f32, hot: bool) -> impl Into
         )
 }
 
+/// A circle that's filled in clockwise from the top.
+fn ring(share: f32, color: u32) -> gpui::Canvas<()> {
+    gpui::canvas(
+        |_, _, _| (),
+        move |b, _, window, _| {
+            let width = px(9.);
+            let radius = (b.size.width.min(b.size.height) - width) / 2.;
+            let mut arc = |share: f32, color: u32| {
+                const STEPS: usize = 90;
+                let mut path = gpui::PathBuilder::stroke(width);
+                for i in 0..=STEPS {
+                    let turn = std::f32::consts::TAU * (share * i as f32 / STEPS as f32 - 0.25);
+                    let at = b.center() + gpui::point(radius * turn.cos(), radius * turn.sin());
+                    if i == 0 { path.move_to(at) } else { path.line_to(at) }
+                }
+                if let Ok(path) = path.build() {
+                    window.paint_path(path, rgb(color));
+                }
+            };
+            arc(1., ACCENT);
+            if share > 0. {
+                arc(share, color);
+            }
+        },
+    )
+}
+
 struct Tip(&'static str);
 
 impl Render for Tip {
@@ -3295,6 +3410,21 @@ mod tests {
             assert!(app.read_with(cx, |t, _| t.page == Page::Storage));
             click(cx, "cancel");
         }
+        click(cx, "Overview");
+        click(cx, "score");
+        assert!(app.read_with(cx, |t, _| t.page == Page::Optimize));
+        app.update(cx, |t, cx| {
+            let bad = optimize::Check { name: "Restart", good: false, detail: String::new(), command: None };
+            t.opt.as_mut().unwrap().checks = vec![bad];
+            cx.notify();
+        });
+        let score = |cx: &mut VisualTestContext| app.read_with(cx, |t, _| optimize::score(&t.problems()).0);
+        assert_eq!(score(cx), 90);
+        click(cx, "ignore-0");
+        assert_eq!(score(cx), 100);
+        assert_eq!(settings::load().ignored, "Restart");
+        click(cx, "ignore-0");
+        assert_eq!(score(cx), 90);
         click(cx, "Overview");
         click(cx, "see-optimize");
         assert!(app.read_with(cx, |t, _| t.page == Page::Optimize));
