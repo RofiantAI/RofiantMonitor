@@ -1,5 +1,5 @@
-use std::{collections::HashMap, fs, os::{fd::{AsRawFd, FromRawFd, OwnedFd}, unix::fs::MetadataExt}, path::Path, time::Instant};
-use sysinfo::{Components, Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
+use std::{collections::HashMap, fs, os::{fd::{AsRawFd, FromRawFd, OwnedFd}, unix::fs::MetadataExt}, path::Path, sync::Mutex, time::Instant};
+use sysinfo::{Components, Pid, ProcessRefreshKind, ProcessStatus, ProcessesToUpdate, System, UpdateKind};
 
 pub const WINDOW: usize = 60;
 
@@ -16,6 +16,8 @@ pub struct Proc {
     pub io: u64,
     /// Started by this user rather than the system.
     pub mine: bool,
+    pub paused: bool,
+    pub parent: Option<Pid>,
 }
 
 #[derive(Clone, Default)]
@@ -116,6 +118,8 @@ impl Monitor {
                     mem: p.memory().saturating_sub(shared_memory(p.pid())),
                     io: process_rate(self.process_starts.get(&pid).copied(), start, d.read_bytes + d.written_bytes, secs),
                     mine: owner(&pid.to_string()) == me,
+                    paused: p.status() == ProcessStatus::Stop,
+                    parent: p.parent(),
                 })
             })
             .collect();
@@ -284,15 +288,22 @@ fn process_start(pid: Pid) -> std::io::Result<u64> {
         .ok_or_else(|| std::io::ErrorKind::InvalidData.into())
 }
 
-/// Ends a process only if it is still the one the user picked: Linux reuses pids.
-pub fn end_process(target: &Proc, force: bool) -> Result<(), String> {
-    const SESSION: [&str; 9] = [
-        "systemd", "dbus-broker", "dbus-daemon", "mango", "kwin_wayland", "gnome-shell",
-        "Hyprland", "sway", "Xwayland",
-    ];
-    if SESSION.contains(&target.name.as_str()) {
-        return Err(format!("{} runs your desktop session. Ending it would log you out.", target.name));
+/// Stopping any of these would freeze the desktop or log the user out.
+const SESSION: [&str; 22] = [
+    "systemd", "dbus-broker", "dbus-broker-launch", "dbus-daemon", "mango", "kwin_wayland", "kwin_x11",
+    "gnome-shell", "plasmashell", "hyprland", "sway", "niri", "river", "labwc", "xwayland",
+    "xwayland-satellite", "xorg", "pipewire", "wireplumber", "xdg-desktop-portal", "waybar", "quickshell",
+];
+
+fn check_session(target: &Proc) -> Result<(), String> {
+    if SESSION.contains(&target.name.to_lowercase().as_str()) {
+        return Err(format!("{} is part of your desktop, so Rofiant leaves it alone.", target.name));
     }
+    Ok(())
+}
+
+/// Signals a process only if it is still the one the user picked: Linux reuses pids.
+fn signal(target: &Proc, signals: &[libc::c_int]) -> Result<(), String> {
     // Hold the kernel's process reference before checking the sampled identity.
     let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, target.pid.as_u32() as libc::pid_t, 0u32) };
     if fd < 0 {
@@ -303,14 +314,89 @@ pub fn end_process(target: &Proc, force: bool) -> Result<(), String> {
     if process_start(target.pid).ok() != Some(target.start) {
         return Err(format!("{} has already closed.", target.name));
     }
-    let signal = if force { libc::SIGKILL } else { libc::SIGTERM };
-    let result = unsafe {
-        libc::syscall(libc::SYS_pidfd_send_signal, fd.as_raw_fd(), signal, std::ptr::null::<libc::siginfo_t>(), 0u32)
+    for signal in signals {
+        let result = unsafe {
+            libc::syscall(libc::SYS_pidfd_send_signal, fd.as_raw_fd(), *signal, std::ptr::null::<libc::siginfo_t>(), 0u32)
+        };
+        if result != 0 {
+            return Err(format!("Couldn't change {}: {}", target.name, std::io::Error::last_os_error()));
+        }
+    }
+    Ok(())
+}
+
+pub fn end_process(target: &Proc, force: bool) -> Result<(), String> {
+    check_session(target)?;
+    if force {
+        return signal(target, &[libc::SIGKILL]);
+    }
+    signal(target, &[libc::SIGTERM])?;
+    if target.paused {
+        // A paused app can't hear the request to close. If it's gone already, that's fine.
+        let _ = signal(target, &[libc::SIGCONT]);
+    }
+    Ok(())
+}
+
+/// The process and the rest of its app: relatives running the same program. Going by name
+/// alone would also catch unrelated apps built on the same one, such as two Electron apps.
+fn same_app<'a>(procs: &'a [Proc], target: &Proc) -> Vec<&'a Proc> {
+    let by_pid: HashMap<Pid, &Proc> = procs.iter().map(|p| (p.pid, p)).collect();
+    let root = |p: &Proc| {
+        let (mut pid, mut parent) = (p.pid, p.parent);
+        while let Some(up) = parent.and_then(|id| by_pid.get(&id)).filter(|up| up.name == p.name) {
+            (pid, parent) = (up.pid, up.parent);
+        }
+        pid
     };
-    if result == 0 {
-        Ok(())
-    } else {
-        Err(format!("Couldn't end {}: {}", target.name, std::io::Error::last_os_error()))
+    let top = root(target);
+    procs.iter().filter(|p| p.name == target.name && root(p) == top).collect()
+}
+
+/// What this run of Rofiant paused, to wake up again when it closes.
+static PAUSED: Mutex<Vec<Proc>> = Mutex::new(Vec::new());
+
+pub fn set_paused(procs: &[Proc], target: &Proc, pause: bool) -> Result<(), String> {
+    let app = same_app(procs, target);
+    if !pause {
+        for p in app {
+            let result = signal(p, &[libc::SIGCONT]);
+            if p.pid == target.pid {
+                result?;
+            }
+            PAUSED.lock().unwrap().retain(|old| (old.pid, old.start) != (p.pid, p.start));
+        }
+        return Ok(());
+    }
+    check_session(target)?;
+    if !target.mine {
+        return Err(format!("{} belongs to the system, so it can't be paused.", target.name));
+    }
+    // Pausing the terminal or launcher Rofiant runs in could leave no way to resume it.
+    let by_pid: HashMap<Pid, &Proc> = procs.iter().map(|p| (p.pid, p)).collect();
+    let mut up = Some(Pid::from_u32(std::process::id()));
+    while let Some(pid) = up {
+        if app.iter().any(|p| p.pid == pid) {
+            return Err(format!("Rofiant was opened from {}, so pausing it isn't safe.", target.name));
+        }
+        up = by_pid.get(&pid).and_then(|p| p.parent);
+    }
+    for p in app {
+        // Helpers come and go. One that just closed is no reason to stop.
+        let result = signal(p, &[libc::SIGSTOP]);
+        if result.is_ok() && !p.paused {
+            PAUSED.lock().unwrap().push(p.clone());
+        }
+        if p.pid == target.pid {
+            result?;
+        }
+    }
+    Ok(())
+}
+
+pub fn resume_all() {
+    for p in PAUSED.lock().unwrap().drain(..) {
+        let _ = signal(&p, &[libc::SIGCONT]);
     }
 }
 
@@ -587,8 +673,28 @@ mod tests {
     }
 
     #[test]
+    fn pausing_stays_within_one_app() {
+        let p = |pid, parent: u32, name: &str| Proc {
+            pid: Pid::from_u32(pid), parent: Some(Pid::from_u32(parent)), name: name.into(),
+            start: 0, cpu: 0., mem: 0, io: 0, mine: true, paused: false,
+        };
+        let all = [
+            p(10, 1, "electron"), p(11, 10, "electron"), p(12, 11, "electron"), p(13, 10, "helper"),
+            p(20, 1, "electron"),
+        ];
+        let pids = |t| same_app(&all, t).iter().map(|p| p.pid.as_u32()).collect::<Vec<_>>();
+        assert_eq!(pids(&all[2]), [10, 11, 12]);
+        assert_eq!(pids(&all[4]), [20]);
+
+        assert!(set_paused(&[p(5, 1, "Mango")], &p(5, 1, "Mango"), true).unwrap_err().contains("desktop"));
+        let me = p(std::process::id(), 7, "rofiant");
+        let shell = p(7, 1, "kitty");
+        assert!(set_paused(&[me, shell.clone()], &shell, true).unwrap_err().contains("opened from"));
+    }
+
+    #[test]
     fn heaviest_adds_up_an_apps_processes() {
-        let p = |name: &str, mem| Proc { pid: Pid::from_u32(1), start: 0, name: name.into(), cpu: 0., mem, io: 0, mine: true };
+        let p = |name: &str, mem| Proc { pid: Pid::from_u32(1), start: 0, name: name.into(), cpu: 0., mem, io: 0, mine: true, paused: false, parent: None };
         let top = heaviest(&[p("one", 50), p("tabs", 30), p("tabs", 30), p("tiny", 1)], 100, 2);
         assert_eq!(top.iter().map(|a| (a.name.as_str(), a.mem)).collect::<Vec<_>>(), [("tabs", 60), ("one", 50)]);
     }
@@ -605,7 +711,7 @@ mod tests {
         let mut child = std::process::Command::new("sleep").arg("60").spawn().unwrap();
         let pid = Pid::from_u32(child.id());
         let start = process_start(pid).unwrap();
-        let mut p = Proc { pid, start: start + 100, name: "sleep".into(), cpu: 0., mem: 0, io: 0, mine: true };
+        let mut p = Proc { pid, start: start + 100, name: "sleep".into(), cpu: 0., mem: 0, io: 0, mine: true, paused: false, parent: None };
         assert!(end_process(&p, false).is_err(), "reused pid must be refused");
         assert!(child.try_wait().unwrap().is_none());
         p.start = start;

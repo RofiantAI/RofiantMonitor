@@ -37,8 +37,8 @@ Try the fix, click **I tried that**, and Rofiant checks again.
 | Page | What you can do |
 |---|---|
 | **Overview** | See how your PC is doing, which apps are using the most, and why it lagged |
-| **Processes** | Search, sort and end anything that's running |
-| **Optimize** | Change the power mode, choose which apps open at login, and free up disk space |
+| **Processes** | Search, sort, pause and end what's running |
+| **Optimize** | Check for settings slowing your PC down, change the power mode, see what delays startup, choose which apps open at login, and free up disk space |
 | **Settings** | Pick a light or dark theme, make everything bigger, and choose what each page shows |
 
 There's no "RAM booster" or registry cleaner here. Every button does what it says.
@@ -115,6 +115,7 @@ Activity is kept in memory for one minute and is gone when you close the app. Yo
 - **Linux only** for now.
 - **AMD graphics only.** NVIDIA and Intel cards aren't read yet.
 - **Ending a process can lose unsaved work.** Rofiant asks first unless you turn that off, and always asks before force closing.
+- **Paused apps stop responding** until you resume them, and may disconnect. Closing Rofiant's window resumes them. If Rofiant was killed instead, reopen it and click Resume.
 - **Emptying the trash is permanent**, and includes trash on connected drives.
 
 ## Contributing

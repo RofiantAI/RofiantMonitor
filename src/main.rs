@@ -819,6 +819,17 @@ impl Rofiant {
         let chosen = self
             .selected
             .and_then(|key| self.shown.iter().find(|p| (p.pid, p.start) == key).cloned());
+        let pause = chosen.clone().map(|p| {
+            let label = if p.paused { "Resume" } else { "Pause" };
+            self.button("pause", label, Kind::Outline).on_click(cx.listener(move |t, _, _, cx| {
+                t.notice = Some(match monitor::set_paused(&t.procs, &p, !p.paused) {
+                    Err(e) => e.into(),
+                    Ok(()) if p.paused => format!("Resumed {}.", p.name).into(),
+                    Ok(()) => format!("Paused {}. It won't respond until you resume it.", p.name).into(),
+                });
+                cx.notify();
+            }))
+        });
         let force = chosen.as_ref().is_some_and(|p| self.asked == Some((p.pid, p.start)));
 
         let head = |id: &'static str, sort: Sort| {
@@ -896,6 +907,7 @@ impl Rofiant {
                             },
                         )))
                     })
+                    .children(pause)
                     .child({
                         let b = self.button(
                             "end",
@@ -980,6 +992,7 @@ impl Rofiant {
                                             .flex()
                                             .gap(px(8.))
                                             .child(div().truncate().font_weight(FontWeight::MEDIUM).child(p.name))
+                                            .when(p.paused, |d| d.child(div().flex_none().text_color(rgb(MUTED)).child("Paused")))
                                             .when(t.settings.show_pid, |d| {
                                                 d.child(
                                                     div()
@@ -1023,6 +1036,29 @@ impl Rofiant {
             return page().child(div().text_color(rgb(MUTED)).child("Loading")).into_any_element();
         };
         let mut out = page().when(self.busy, |d| d.opacity(0.7));
+
+        let summary = match o.checks.iter().filter(|c| !c.good).count() {
+            0 => "Checkup: all good".to_string(),
+            1 => "Checkup: 1 thing to look at".into(),
+            n => format!("Checkup: {n} things to look at"),
+        };
+        out = out.child(section(summary)).child(card().children(o.checks.into_iter().enumerate().map(
+            |(i, c)| {
+                let control = match (c.good, c.command) {
+                    (true, _) => div().text_size(px(13.)).text_color(rgb(MUTED)).child("Good").into_any_element(),
+                    (_, None) => div().text_size(px(13.)).text_color(rgb(HOT)).child("Needs a look").into_any_element(),
+                    (_, Some(command)) => self
+                        .button(("fix", i), "Copy fix", Kind::Outline)
+                        .on_click(cx.listener(move |t, _, _, cx| {
+                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(command.into()));
+                            t.notice = Some(format!("Copied. Paste this in a terminal: {command}").into());
+                            cx.notify();
+                        }))
+                        .into_any_element(),
+                };
+                row(c.name, c.detail, control).when(i > 0, |d| d.border_t_1().border_color(rgb(BORDER)))
+            },
+        )));
 
         if !o.modes.is_empty() {
             let mut seg = div().flex().flex_none().gap(px(4.)).p(px(4.)).rounded(px(12.)).bg(rgb(SECONDARY));
@@ -1071,6 +1107,23 @@ impl Rofiant {
             );
         }
         out = out.child(section("Apps that open at login")).child(list);
+
+        if !o.slow_starts.is_empty() {
+            let title = if o.boot.is_empty() { "Startup".to_string() } else { format!("Startup took {}", o.boot) };
+            out = out
+                .child(section(title))
+                .child(card().children(o.slow_starts.into_iter().enumerate().map(|(i, (name, time))| {
+                    row(name, "", div().text_size(px(13.)).text_color(rgb(MUTED)).child(time))
+                        .when(i > 0, |d| d.border_t_1().border_color(rgb(BORDER)))
+                })))
+                .child(
+                    div()
+                        .px(px(4.))
+                        .text_size(px(12.))
+                        .text_color(rgb(MUTED))
+                        .child("The slowest services. Some load in the background, so they may not be holding you up."),
+                );
+        }
 
         out.child(section("Disk space"))
             .child(
@@ -1330,16 +1383,17 @@ fn card() -> Div {
         .bg(rgb(0x2b2b2b))
 }
 
-fn section(label: &'static str) -> impl IntoElement {
+fn section(label: impl Into<SharedString>) -> impl IntoElement {
     div()
         .px(px(4.))
         .mt(px(12.))
         .text_size(px(15.))
         .font_weight(FontWeight::SEMIBOLD)
-        .child(label)
+        .child(label.into())
 }
 
 fn row(title: impl Into<SharedString>, detail: impl Into<SharedString>, control: impl IntoElement) -> Div {
+    let detail = detail.into();
     div()
         .flex()
         .items_center()
@@ -1348,9 +1402,12 @@ fn row(title: impl Into<SharedString>, detail: impl Into<SharedString>, control:
         .p(px(16.))
         .child(
             div()
+                .flex_1()
                 .min_w_0()
                 .child(div().truncate().text_size(px(14.)).child(title.into()))
-                .child(div().text_size(px(12.)).text_color(rgb(MUTED)).child(detail.into())),
+                .when(!detail.is_empty(), |d| {
+                    d.child(div().text_size(px(12.)).text_color(rgb(MUTED)).child(detail))
+                }),
         )
         .child(control)
 }
@@ -1556,7 +1613,12 @@ fn main() {
             KeyBinding::new("tab", Tab, None),
             KeyBinding::new("shift-tab", TabPrev, None),
         ]);
-        cx.on_window_closed(|cx| cx.quit()).detach();
+        cx.on_window_closed(|cx| {
+            // Nothing should stay frozen once the app that froze it is gone.
+            monitor::resume_all();
+            cx.quit()
+        })
+        .detach();
         let bounds = Bounds::centered(None, size(gpui::px(1080.), gpui::px(720.)), cx);
         cx.open_window(
             WindowOptions {
@@ -1667,6 +1729,33 @@ mod tests {
         cx.simulate_keystrokes("tab tab tab tab tab tab tab down");
         assert_eq!(app.read_with(cx, |t, _| t.selected), Some(key));
 
+        let state = || {
+            let stat = std::fs::read_to_string(format!("/proc/{}/stat", key.0)).unwrap();
+            stat.rsplit_once(") ").unwrap().1.chars().next().unwrap()
+        };
+        let becomes_paused = |paused: bool| {
+            (0..100).any(|_| {
+                std::thread::sleep(Duration::from_millis(5));
+                (state() == 'T') == paused
+            })
+        };
+        click(cx, "pause");
+        assert!(becomes_paused(true));
+        wait(cx, 1);
+        click(cx, "pause");
+        assert!(becomes_paused(false), "the same button resumes it");
+        wait(cx, 1);
+        click(cx, "pause");
+        assert!(becomes_paused(true));
+        monitor::resume_all();
+        assert!(becomes_paused(false), "closing Rofiant resumes it");
+        click(cx, "dismiss");
+        wait(cx, 1);
+        click(cx, "pause");
+        assert!(becomes_paused(true));
+        // Ending it below also shows that a paused app can still be closed.
+        wait(cx, 1);
+
         click(cx, "end");
         click(cx, "cancel");
         assert!(child.try_wait().unwrap().is_none(), "cancel must not end it");
@@ -1681,8 +1770,10 @@ mod tests {
         click(cx, "clear");
         assert!(app.read_with(cx, |t, _| t.search.is_empty() && t.notice.is_none()));
 
+        // Tall enough to reach every button without scrolling.
+        cx.simulate_resize(size(gpui::px(1200.), gpui::px(3000.)));
         click(cx, "Optimize");
-        assert!(app.read_with(cx, |t, _| t.opt.is_some() && !t.busy));
+        assert!(app.read_with(cx, |t, _| t.opt.as_ref().is_some_and(|o| !o.checks.is_empty()) && !t.busy));
         for button in ["trash", "thumbs"] {
             click(cx, button);
             assert!(app.read_with(cx, |t, _| t.confirm.is_some()));

@@ -8,6 +8,19 @@ pub struct State {
     pub startup: Vec<Startup>,
     pub trash: u64,
     pub thumbnails: u64,
+    pub checks: Vec<Check>,
+    /// Boot time as systemd words it, and what took longest.
+    pub boot: String,
+    pub slow_starts: Vec<(String, String)>,
+}
+
+#[derive(Clone)]
+pub struct Check {
+    pub name: &'static str,
+    pub good: bool,
+    pub detail: String,
+    /// A command that fixes it.
+    pub command: Option<&'static str>,
 }
 
 #[derive(Clone)]
@@ -20,7 +33,11 @@ pub struct Startup {
 pub fn load() -> State {
     let list = run("powerprofilesctl", &["list"]).unwrap_or_default();
     let (modes, mode) = parse_modes(&list);
+    let (boot, slow_starts) = boot_times();
     State {
+        checks: checkup(&mode),
+        boot,
+        slow_starts,
         modes,
         mode,
         startup: startup_apps(),
@@ -30,7 +47,7 @@ pub fn load() -> State {
 }
 
 fn run(cmd: &str, args: &[&str]) -> Result<String, String> {
-    let out = Command::new(cmd).args(args).output().map_err(|e| format!("{cmd}: {e}"))?;
+    let out = Command::new(cmd).args(args).env("LC_ALL", "C").output().map_err(|e| format!("{cmd}: {e}"))?;
     if out.status.success() {
         Ok(String::from_utf8_lossy(&out.stdout).into_owned())
     } else {
@@ -54,6 +71,104 @@ fn parse_modes(list: &str) -> (Vec<String>, String) {
     }
     modes.reverse();
     (modes, active)
+}
+
+fn checkup(mode: &str) -> Vec<Check> {
+    let mut out = Vec::new();
+    let mut add = |name, good, detail: &str, command| out.push(Check { name, good, detail: detail.into(), command });
+
+    if let Some(percent) = run("df", &["-P", "/"]).ok().and_then(|t| percent_full(&t)) {
+        let note = if percent < 90 { "Plenty of room." } else { "A nearly full disk can slow your PC down." };
+        add("Disk space", percent < 90, &format!("{percent}% full. {note}"), None);
+    }
+    if let Some(trimmed) = disk_is_trimmed() {
+        add(
+            "SSD upkeep",
+            trimmed,
+            if trimmed { "Your SSD is tidied automatically." } else { "Without regular tidying, SSDs can slow down over time." },
+            Some("sudo systemctl enable --now fstrim.timer"),
+        );
+    }
+    if let Some(full) = gpu_fully_visible(Path::new("/sys/class/drm")) {
+        add(
+            "Resizable BAR",
+            full,
+            if full { "On." } else { "Off. If your PC supports it, turning it on in the BIOS can make some games faster." },
+            None,
+        );
+    }
+    let swap = fs::read_to_string("/proc/swaps").is_ok_and(|t| t.lines().count() > 1);
+    add(
+        "Swap space",
+        swap,
+        if swap { "There's room to spill over when memory fills up." } else { "Without it, apps may freeze or close when memory fills up." },
+        None,
+    );
+    // Arch deletes the running kernel's modules when it updates the kernel.
+    let modules = Path::new("/lib/modules");
+    if let (true, Ok(kernel)) = (modules.is_dir(), fs::read_to_string("/proc/sys/kernel/osrelease")) {
+        let current = modules.join(kernel.trim()).is_dir();
+        add("Restart", current, if current { "Not needed." } else { "Restart to finish a system update." }, None);
+    }
+    if !mode.is_empty() {
+        let fast = mode != "power-saver";
+        add("Power mode", fast, if fast { "Not holding your PC back." } else { "Save power is on, which slows your PC down." }, None);
+    }
+    out.sort_by_key(|c| c.good);
+    out
+}
+
+fn percent_full(df: &str) -> Option<u32> {
+    df.lines().nth(1)?.split_whitespace().nth(4)?.strip_suffix('%')?.parse().ok()
+}
+
+/// None when there's no SSD that needs it.
+fn disk_is_trimmed() -> Option<bool> {
+    let read = |p: PathBuf| fs::read_to_string(p).unwrap_or_default().trim().to_string();
+    let ssd = fs::read_dir("/sys/block").ok()?.flatten().any(|d| {
+        let name = d.file_name().to_string_lossy().into_owned();
+        (name.starts_with("nvme") || name.starts_with("sd"))
+            && read(d.path().join("queue/rotational")) == "0"
+            && read(d.path().join("queue/discard_granularity")) != "0"
+    });
+    let mounts = fs::read_to_string("/proc/mounts").unwrap_or_default();
+    let while_running = mounts.lines().any(|l| {
+        let f: Vec<&str> = l.split(' ').collect();
+        f.get(1) == Some(&"/") && f.get(3).is_some_and(|o| o.split(',').any(|o| o.starts_with("discard")))
+    });
+    ssd.then(|| while_running || run("systemctl", &["is-enabled", "fstrim.timer"]).is_ok())
+}
+
+/// Whether the processor can reach all of an AMD card's memory. None if there's no such card.
+fn gpu_fully_visible(drm: &Path) -> Option<bool> {
+    let read = |p: PathBuf| fs::read_to_string(p).ok()?.trim().parse::<u64>().ok();
+    let (total, visible) = fs::read_dir(drm)
+        .ok()?
+        .flatten()
+        .filter_map(|e| {
+            let dev = e.path().join("device");
+            Some((read(dev.join("mem_info_vram_total"))?, read(dev.join("mem_info_vis_vram_total"))?))
+        })
+        .max()?;
+    // Graphics built into the processor has little memory of its own, so it doesn't apply.
+    (total >= 2 << 30).then_some(visible >= total / 10 * 9)
+}
+
+fn boot_times() -> (String, Vec<(String, String)>) {
+    let boot = run("systemd-analyze", &["time", "--no-pager"]).unwrap_or_default();
+    let boot = boot.lines().next().and_then(|l| l.rsplit_once(" = ")).map_or(String::new(), |(_, t)| t.trim().into());
+    let blame = run("systemd-analyze", &["blame", "--no-pager"]).unwrap_or_default();
+    (boot, parse_blame(&blame))
+}
+
+/// Services that took a second or longer, slowest first.
+fn parse_blame(text: &str) -> Vec<(String, String)> {
+    text.lines()
+        .filter_map(|l| l.trim().rsplit_once(' '))
+        .filter(|(time, unit)| unit.ends_with(".service") && !time.ends_with("ms"))
+        .map(|(time, unit)| (unit.trim_end_matches(".service").to_string(), time.to_string()))
+        .take(5)
+        .collect()
 }
 
 pub fn set_mode(mode: &str) -> Result<(), String> {
@@ -221,6 +336,14 @@ mod tests {
         assert!(parse("OnlyShowIn=KDE;\n", "Plasma:KDE").is_some());
         assert!(parse("NotShowIn=GNOME;\n", "GNOME").is_none());
         assert!(parse("TryExec=missing-rofiant-test-executable\n", "KDE").is_none());
+    }
+
+    #[test]
+    fn reads_checkup_tools() {
+        let blame = "1min 2.5s update.service\n   5.1s dev-sda.device\n   2.345s net.service\n   900ms tiny.service\n";
+        assert_eq!(parse_blame(blame), [("update".into(), "1min 2.5s".into()), ("net".into(), "2.345s".into())]);
+        assert_eq!(percent_full("Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/x 9 8 1 93% /\n"), Some(93));
+        assert_eq!(percent_full(""), None);
     }
 
     #[test]
