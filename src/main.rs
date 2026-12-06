@@ -12,7 +12,7 @@ use gpui::{
 };
 use monitor::{Diagnosis, Monitor, Proc, Sample, WINDOW, bytes};
 use settings::Settings;
-use std::{borrow::Cow, cmp::Reverse, collections::{HashMap, VecDeque}, sync::{Arc, atomic::{AtomicBool, AtomicU32, Ordering::Relaxed}}, time::Duration};
+use std::{borrow::Cow, cmp::Reverse, collections::{HashMap, VecDeque}, sync::{Arc, atomic::{AtomicBool, AtomicU32, Ordering::Relaxed}}, time::{Duration, Instant}};
 use sysinfo::Pid;
 
 actions!(rofiant, [Tab, TabPrev]);
@@ -152,6 +152,34 @@ enum Kind {
     Destructive,
 }
 
+struct Recheck {
+    requested: Instant,
+    baseline: Option<Instant>,
+    samples: usize,
+    seconds_left: usize,
+}
+
+impl Recheck {
+    fn new(requested: Instant) -> Self {
+        Self { requested, baseline: None, samples: 0, seconds_left: RECHECK_SECS }
+    }
+
+    fn observe(&mut self, started: Instant) -> Option<usize> {
+        if started < self.requested {
+            return None;
+        }
+        let Some(baseline) = self.baseline else {
+            self.baseline = Some(started);
+            return None;
+        };
+        self.samples += 1;
+        let remaining = Duration::from_secs(RECHECK_SECS as u64)
+            .saturating_sub(started.duration_since(baseline));
+        self.seconds_left = remaining.as_secs_f64().ceil() as usize;
+        (remaining.is_zero() && self.samples >= 3).then_some(self.samples)
+    }
+}
+
 struct Rofiant {
     focus: FocusHandle,
     search_focus: FocusHandle,
@@ -173,7 +201,7 @@ struct Rofiant {
     /// Asked to end politely already, so the next attempt may force it.
     asked: Option<(Pid, u64)>,
     diagnosis: Option<Diagnosis>,
-    recheck: Option<usize>,
+    recheck: Option<Recheck>,
     opt: Option<optimize::State>,
     busy: bool,
     confirm: Option<Confirm>,
@@ -187,14 +215,14 @@ impl Rofiant {
         cx.spawn(async move |this, cx| {
             let mut mon = cx.background_spawn(async { Monitor::new() }).await;
             loop {
-                let ((sample, procs), back) = cx
+                let ((sample, procs), started, back) = cx
                     .background_spawn(async move {
-                        let r = mon.sample();
-                        (r, mon)
+                        let started = Instant::now();
+                        (mon.sample(), started, mon)
                     })
                     .await;
                 mon = back;
-                if this.update(cx, |t, cx| t.tick(sample, procs, cx)).is_err() {
+                if this.update(cx, |t, cx| t.tick(sample, procs, started, cx)).is_err() {
                     return;
                 }
                 cx.background_executor().timer(Duration::from_secs(1)).await;
@@ -241,26 +269,22 @@ impl Rofiant {
         }
     }
 
-    fn tick(&mut self, sample: Sample, procs: Vec<Proc>, cx: &mut Context<Self>) {
+    fn tick(&mut self, sample: Sample, procs: Vec<Proc>, started: Instant, cx: &mut Context<Self>) {
         self.history.push_back(sample);
         if self.history.len() > WINDOW {
             self.history.pop_front();
         }
         self.procs = procs;
-        if let Some(left) = self.recheck {
-            if left <= 1 {
-                self.recheck = None;
-                self.diagnose(RECHECK_SECS);
-            } else {
-                self.recheck = Some(left - 1);
-            }
+        if let Some(count) = self.recheck.as_mut().and_then(|check| check.observe(started)) {
+            self.recheck = None;
+            self.diagnose(count);
         }
         cx.notify();
     }
 
-    fn diagnose(&mut self, secs: usize) {
+    fn diagnose(&mut self, count: usize) {
         let all = self.history.make_contiguous();
-        self.diagnosis = Some(monitor::diagnose(&all[all.len().saturating_sub(secs)..], self.settings.fahrenheit));
+        self.diagnosis = Some(monitor::diagnose(&all[all.len().saturating_sub(count)..], self.settings.fahrenheit));
     }
 
     fn go(&mut self, page: Page, cx: &mut Context<Self>) {
@@ -499,10 +523,14 @@ impl Rofiant {
         let ready = self.history.len() >= 5;
         let now = self.history.back().cloned().unwrap_or_default();
 
-        let (title, detail, advice) = match (&self.diagnosis, self.recheck) {
-            (_, Some(left)) => (
+        let (title, detail, advice) = match (&self.diagnosis, self.recheck.as_ref()) {
+            (_, Some(check)) => (
                 "Checking again".to_string(),
-                format!("Use your PC normally for {left} more seconds."),
+                if check.seconds_left == 0 {
+                    "Collecting the last readings.".into()
+                } else {
+                    format!("Use your PC normally for {} more seconds.", check.seconds_left)
+                },
                 String::new(),
             ),
             (Some(d), _) => (d.title.clone(), d.detail.clone(), d.advice.clone()),
@@ -557,7 +585,7 @@ impl Rofiant {
                     actions = actions.child(
                         self.button("fixed", "I tried that", Kind::Ghost).on_click(cx.listener(
                             |t, _, _, cx| {
-                                t.recheck = Some(RECHECK_SECS);
+                                t.recheck = Some(Recheck::new(Instant::now()));
                                 cx.notify();
                             },
                         )),
@@ -1563,6 +1591,20 @@ mod tests {
             cx.executor().advance_clock(Duration::from_secs(1));
             cx.run_until_parked();
         }
+    }
+
+    #[test]
+    fn recheck_counts_only_full_post_click_intervals() {
+        let click = Instant::now();
+        let mut check = Recheck::new(click);
+        assert_eq!(check.observe(click - Duration::from_millis(500)), None);
+        let baseline = click + Duration::from_millis(500);
+        assert_eq!(check.observe(baseline), None);
+        for secs in [1, 3, 7, 9] {
+            assert_eq!(check.observe(baseline + Duration::from_secs(secs)), None);
+        }
+        assert_eq!(check.seconds_left, 1);
+        assert_eq!(check.observe(baseline + Duration::from_secs(10)), Some(5));
     }
 
     // Never confirms the trash or changes settings: this runs on the developer's own PC.
