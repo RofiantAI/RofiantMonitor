@@ -60,7 +60,7 @@ pub struct Monitor {
     components: Components,
     last: Instant,
     pressure: [Option<u64>; 3],
-    disk_bytes: Option<u64>,
+    disk_sectors: HashMap<String, u64>,
 }
 
 impl Monitor {
@@ -70,7 +70,7 @@ impl Monitor {
             components: Components::new_with_refreshed_list(),
             last: Instant::now(),
             pressure: [None; 3],
-            disk_bytes: None,
+            disk_sectors: HashMap::new(),
         }
     }
 
@@ -128,12 +128,9 @@ impl Monitor {
             self.pressure[i] = now;
         }
 
-        let disk_now = disk_bytes();
-        let disk = match (disk_now, self.disk_bytes) {
-            (Some(now), Some(before)) => (now.saturating_sub(before) as f64 / secs) as u64,
-            _ => 0,
-        };
-        self.disk_bytes = disk_now;
+        let disk_now = disk_sectors();
+        let disk = (sector_delta(&self.disk_sectors, &disk_now) as f64 * 512. / secs) as u64;
+        self.disk_sectors = disk_now;
 
         let sample = Sample {
             cpu: self.sys.global_cpu_usage(),
@@ -189,20 +186,30 @@ fn pressure_total(text: &str) -> Option<u64> {
         .ok()
 }
 
-fn disk_bytes() -> Option<u64> {
-    let mut sectors = 0u64;
-    for dev in fs::read_dir("/sys/block").ok()?.flatten() {
-        let name = dev.file_name().to_string_lossy().into_owned();
-        if ["loop", "ram", "zram", "dm-", "md"].iter().any(|p| name.starts_with(p)) {
-            continue;
-        }
-        let stat = fs::read_to_string(dev.path().join("stat")).unwrap_or_default();
-        let f: Vec<u64> = stat.split_whitespace().filter_map(|x| x.parse().ok()).collect();
-        if f.len() > 6 {
-            sectors += f[2] + f[6];
-        }
-    }
-    Some(sectors * 512)
+fn disk_sectors() -> HashMap<String, u64> {
+    fs::read_dir("/sys/block")
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|dev| {
+            let name = dev.file_name().to_string_lossy().into_owned();
+            if ["loop", "ram", "zram", "dm-", "md"].iter().any(|p| name.starts_with(p)) {
+                return None;
+            }
+            let stat = fs::read_to_string(dev.path().join("stat")).ok()?;
+            let fields: Vec<_> = stat.split_whitespace().collect();
+            let read = fields.get(2)?.parse::<u64>().ok()?;
+            let written = fields.get(6)?.parse::<u64>().ok()?;
+            let identity = fs::read_to_string(dev.path().join("diskseq")).unwrap_or_default();
+            Some((format!("{name}:{identity}"), read + written))
+        })
+        .collect()
+}
+
+fn sector_delta(before: &HashMap<String, u64>, now: &HashMap<String, u64>) -> u64 {
+    now.iter()
+        .filter_map(|(device, sectors)| Some(sectors.saturating_sub(*before.get(device)?)))
+        .sum()
 }
 
 /// The graphics card with the most memory, which skips the one built into the processor.
@@ -553,6 +560,13 @@ mod tests {
         assert_eq!(result.cause, Cause::Unknown);
         assert!(result.detail.contains("Too few readings to assess memory pressure"));
         assert!(result.detail.contains("processor temperature"));
+    }
+
+    #[test]
+    fn disk_rate_ignores_new_and_removed_devices() {
+        let before = HashMap::from([("disk:1".into(), 100), ("disk:2".into(), 500)]);
+        let after = HashMap::from([("disk:1".into(), 120), ("disk:3".into(), 9_000)]);
+        assert_eq!(sector_delta(&before, &after), 20);
     }
 
     #[test]
