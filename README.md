@@ -40,7 +40,7 @@ Try the fix, click **I tried that**, and Rofiant checks again.
 | **Processes** | Search, sort, pause and end what's running |
 | **History** | Look back at slowdowns Rofiant noticed by itself, and which app was using the most. It can notify you about them too. |
 | **Optimize** | Check for settings slowing your PC down (like memory, screen and processor speed), change the power mode, switch to the fastest one while you play games, see what delays startup, and choose which apps open at login |
-| **Storage** | See what's using your disk space, and clear what's safe to |
+| **Storage** | See what's using your disk space, clear what's safe to, and find files you have more than once |
 | **Settings** | Pick a light or dark theme, make everything bigger, and choose what each page shows |
 
 There's no "RAM booster" or registry cleaner here. Every button does what it says.

@@ -2,8 +2,9 @@
 use crate::optimize::{run, xdg};
 use std::{
     cmp::Reverse,
-    collections::HashSet,
-    env, fs, io,
+    collections::{HashMap, HashSet},
+    env, fs,
+    io::{self, Read},
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     process::Command,
@@ -276,6 +277,104 @@ fn is_personal(path: &Path) -> bool {
     path.iter().all(|part| !part.to_string_lossy().starts_with('.') && part != "steamapps")
 }
 
+/// Files that are exactly the same.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Copies {
+    /// Of each one.
+    pub size: u64,
+    pub files: Vec<PathBuf>,
+}
+
+impl Copies {
+    pub fn wasted(&self) -> u64 {
+        self.size * (self.files.len() as u64).saturating_sub(1)
+    }
+}
+
+/// Files in a folder that exist more than once, starting with those that waste the most.
+pub fn duplicates(folder: &Path) -> Vec<Copies> {
+    let mut sizes: HashMap<u64, Vec<PathBuf>> = HashMap::new();
+    let mut seen = HashSet::new();
+    let mut left = vec![folder.to_path_buf()];
+    while let Some(place) = left.pop() {
+        // Code projects are full of copies that need to stay where they are.
+        if place != folder && place.join(".git").exists() {
+            continue;
+        }
+        for e in fs::read_dir(&place).into_iter().flatten().flatten() {
+            // Doesn't follow links.
+            let Ok(m) = e.metadata() else { continue };
+            let name = e.file_name();
+            if !is_personal(Path::new(&name)) || name == "node_modules" {
+                continue;
+            }
+            if m.is_dir() {
+                left.push(e.path());
+            // One file in two places doesn't take up any more space.
+            } else if m.is_file() && m.len() >= 1 << 20 && seen.insert((m.dev(), m.ino())) {
+                sizes.entry(m.len()).or_default().push(e.path());
+            }
+        }
+    }
+    let mut found = Vec::new();
+    for (size, files) in sizes.into_iter().filter(|(_, files)| files.len() > 1) {
+        // Most files that happen to be the same size already differ at the start.
+        let mut starts: HashMap<Vec<u8>, Vec<Copies>> = HashMap::new();
+        for file in files {
+            let Ok(start) = beginning(&file) else { continue };
+            let groups = starts.entry(start).or_default();
+            match groups.iter_mut().find(|g| same(&g.files[0], &file).unwrap_or(false)) {
+                Some(group) => group.files.push(file),
+                None => groups.push(Copies { size, files: vec![file] }),
+            }
+        }
+        found.extend(starts.into_values().flatten().filter(|g| g.files.len() > 1));
+    }
+    found.iter_mut().for_each(|g| g.files.sort());
+    found.sort_by_key(|g| Reverse(g.wasted()));
+    found
+}
+
+fn beginning(file: &Path) -> io::Result<Vec<u8>> {
+    let mut start = Vec::new();
+    fs::File::open(file)?.take(4096).read_to_end(&mut start)?;
+    Ok(start)
+}
+
+fn same(a: &Path, b: &Path) -> io::Result<bool> {
+    const PART: u64 = 1 << 20;
+    let (mut a, mut b) = (fs::File::open(a)?, fs::File::open(b)?);
+    let (mut left, mut right) = (Vec::new(), Vec::new());
+    loop {
+        left.clear();
+        right.clear();
+        a.by_ref().take(PART).read_to_end(&mut left)?;
+        b.by_ref().take(PART).read_to_end(&mut right)?;
+        if left != right {
+            return Ok(false);
+        }
+        if left.is_empty() {
+            return Ok(true);
+        }
+    }
+}
+
+/// Moves one copy to the trash, if there's still another just like it.
+pub fn trash_copy(file: &Path, others: &[PathBuf]) -> Result<(), String> {
+    let id = |p: &Path| fs::symlink_metadata(p).ok().filter(|m| m.is_file()).map(|m| (m.dev(), m.ino()));
+    // It may have changed since it was found, or become a link to this very file.
+    let spare = id(file).is_some()
+        && others.iter().any(|o| id(o).is_some() && id(o) != id(file) && same(file, o).unwrap_or(false));
+    if !spare {
+        return Err("Rofiant left it alone, because its copies have changed. Scan again.".into());
+    }
+    if cfg!(test) {
+        // Tests only have files of their own here, which don't belong in the developer's trash.
+        return fs::remove_file(file).map_err(|e| e.to_string());
+    }
+    run("gio", &["trash", "--", &file.to_string_lossy()]).map(drop).map_err(|e| format!("Couldn't move it to the trash: {e}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -301,6 +400,38 @@ mod tests {
         assert!((102 << 20..106 << 20).contains(&items[0].size), "counted once, without the link");
         assert_eq!(files.len(), 1, "hidden files are left out");
         assert!(scan(Path::new("/no-such-folder")).0.is_empty());
+    }
+
+    #[test]
+    fn finds_copies() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = |p: &str| dir.path().join(p);
+        let put = |p: &str, last: u8| {
+            fs::create_dir_all(path(p).parent().unwrap()).unwrap();
+            let mut data = vec![1; 3 << 20];
+            *data.last_mut().unwrap() = last;
+            fs::write(path(p), data).unwrap();
+        };
+        put("a.mp4", 1);
+        put("videos/b.mp4", 1);
+        put("different-at-the-end.mp4", 2);
+        put(".hidden/c.mp4", 1);
+        put("code/d.mp4", 1);
+        fs::create_dir(path("code/.git")).unwrap();
+        fs::hard_link(path("different-at-the-end.mp4"), path("same-file.mp4")).unwrap();
+        std::os::unix::fs::symlink(path("a.mp4"), path("link.mp4")).unwrap();
+        let found = duplicates(dir.path());
+        assert_eq!(found, [Copies { size: 3 << 20, files: vec![path("a.mp4"), path("videos/b.mp4")] }]);
+        assert_eq!(found[0].wasted(), 3 << 20);
+
+        let others = [path("videos/b.mp4")];
+        assert!(trash_copy(&path("a.mp4"), &[]).is_err(), "the only one");
+        assert!(trash_copy(&path("a.mp4"), &[path("link.mp4")]).is_err(), "a link to itself");
+        put("videos/b.mp4", 9);
+        assert!(trash_copy(&path("a.mp4"), &others).is_err(), "not the same anymore");
+        put("videos/b.mp4", 1);
+        assert_eq!(trash_copy(&path("a.mp4"), &others), Ok(()));
+        assert!(!path("a.mp4").exists() && path("videos/b.mp4").exists());
     }
 
     #[test]

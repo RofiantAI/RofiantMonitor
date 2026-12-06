@@ -186,6 +186,12 @@ enum Cleanup {
     Done(u64),
 }
 
+enum Dupes {
+    Ready,
+    Scanning,
+    Found(Vec<storage::Copies>),
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Kind {
     Primary,
@@ -335,6 +341,7 @@ struct Rofiant {
     folder: PathBuf,
     items: Option<Vec<storage::Item>>,
     big_files: Vec<storage::Item>,
+    dupes: Dupes,
     cleanup: Cleanup,
     /// What's switched on to be cleaned up.
     cleaning: Vec<Leftover>,
@@ -416,6 +423,7 @@ impl Rofiant {
             folder: storage::home(),
             items: None,
             big_files: Vec::new(),
+            dupes: Dupes::Ready,
             cleanup: Cleanup::Ready,
             cleaning: Vec::new(),
             motion: Motion {
@@ -644,6 +652,50 @@ impl Rofiant {
             self.cleanup = Cleanup::Cleaning;
             self.tidy(Some(self.cleaning.clone()), cx);
         }
+    }
+
+    fn find_dupes(&mut self, cx: &mut Context<Self>) {
+        self.dupes = Dupes::Scanning;
+        cx.spawn(async move |this, cx| {
+            let found = cx.background_spawn(async { storage::duplicates(&storage::home()) }).await;
+            let _ = this.update(cx, |t, cx| {
+                t.dupes = Dupes::Found(found);
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn trash_copy(&mut self, file: PathBuf, cx: &mut Context<Self>) {
+        let Dupes::Found(groups) = &self.dupes else { return };
+        let Some(group) = groups.iter().find(|g| g.files.contains(&file)) else { return };
+        let others: Vec<PathBuf> = group.files.iter().filter(|f| **f != file).cloned().collect();
+        // One at a time, or two clicks could get rid of each other's last copy.
+        if self.busy {
+            return;
+        }
+        self.busy = true;
+        cx.spawn(async move |this, cx| {
+            let path = file.clone();
+            let done = cx.background_spawn(async move { storage::trash_copy(&path, &others) }).await;
+            let _ = this.update(cx, |t, cx| {
+                t.busy = false;
+                match done {
+                    Ok(()) => {
+                        if let Dupes::Found(groups) = &mut t.dupes {
+                            groups.iter_mut().for_each(|g| g.files.retain(|f| *f != file));
+                            groups.retain(|g| g.files.len() > 1);
+                        }
+                        t.notice = Some("Moved to the trash.".into());
+                    }
+                    Err(e) => t.notice = Some(e.into()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
     }
 
     fn look_in(&mut self, folder: PathBuf, cx: &mut Context<Self>) {
@@ -2048,6 +2100,78 @@ impl Rofiant {
         card().child(row(title, detail, control)).children(choices)
     }
 
+    fn dupes_card(&self, cx: &mut Context<Self>) -> Div {
+        const SHOWN: usize = 20;
+        let scan = |label: &'static str, kind: Kind| {
+            self.button("find-dupes", label, kind).on_click(cx.listener(|t, _, _, cx| t.find_dupes(cx))).into_any_element()
+        };
+        let (title, detail, control) = match &self.dupes {
+            Dupes::Ready => (
+                "Find files you have more than once".to_string(),
+                "Looks through your home folder for copies over 1 MB".to_string(),
+                scan("Scan", Kind::Primary),
+            ),
+            Dupes::Scanning => (
+                "Comparing your files".into(),
+                "This can take a few minutes".into(),
+                spinner("comparing", MUTED, self.settings.animations),
+            ),
+            Dupes::Found(groups) if groups.is_empty() => {
+                ("No duplicates".into(), "Every file over 1 MB is one of a kind".into(), scan("Scan again", Kind::Outline))
+            }
+            Dupes::Found(groups) => {
+                let wasted = groups.iter().map(|g| g.wasted()).sum();
+                let more = if groups.len() > SHOWN { format!(" Showing the {SHOWN} biggest.") } else { String::new() };
+                (
+                    format!("{} taken up by duplicates", bytes(wasted)),
+                    format!("Some may be there on purpose, so check before removing one.{more}"),
+                    scan("Scan again", Kind::Outline),
+                )
+            }
+        };
+        let groups = match &self.dupes {
+            Dupes::Found(groups) => &groups[..groups.len().min(SHOWN)],
+            _ => &[],
+        };
+        let home = storage::home();
+        let list = groups.iter().enumerate().map(|(g, group)| {
+            let name = group.files[0].file_name().unwrap_or_default().to_string_lossy().into_owned();
+            let count = div().flex_none().text_size(px(13.)).text_color(rgb(MUTED)).child(format!(
+                "{} copies, {} each",
+                group.files.len(),
+                bytes(group.size)
+            ));
+            let files = group.files.iter().enumerate().map(|(i, file)| {
+                let (show, trash) = (file.clone(), file.clone());
+                div()
+                    .px(px(16.))
+                    .pb(px(8.))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(13.))
+                            .text_color(rgb(MUTED))
+                            .child(file.strip_prefix(&home).unwrap_or(file).display().to_string()),
+                    )
+                    .child(
+                        self.button(SharedString::from(format!("show-copy-{g}-{i}")), "Show", Kind::Ghost)
+                            .on_click(cx.listener(move |_, _, _, cx| cx.reveal_path(&show))),
+                    )
+                    .child(
+                        self.button(SharedString::from(format!("trash-copy-{g}-{i}")), "Move to trash", Kind::Outline)
+                            .on_click(cx.listener(move |t, _, _, cx| t.trash_copy(trash.clone(), cx))),
+                    )
+            });
+            div().border_t_1().border_color(rgb(BORDER)).child(row(name, "", count)).children(files)
+        });
+        card().child(row(title, detail, control)).children(list)
+    }
+
     fn storage_page(&self, cx: &mut Context<Self>) -> AnyElement {
         let Some(state) = &self.storage else {
             let shapes = div().flex().flex_col().gap(px(24.)).children((0..3).map(|_| bone(320., 20.)));
@@ -2068,6 +2192,7 @@ impl Rofiant {
         );
 
         out = out.child(section("Clean up")).child(self.cleanup_card(state, cx));
+        out = out.child(section("Duplicate files")).child(self.dupes_card(cx));
 
         let place = if self.folder == home { "Your home folder".to_string() } else { name(&self.folder) };
         let up = self.folder.parent().filter(|_| self.folder != home).map(|p| p.to_path_buf());
@@ -3383,6 +3508,18 @@ mod tests {
         assert!(app.read_with(cx, |t, _| t.folder == stuff && t.items.as_ref().is_some_and(|i| i.len() == 1)));
         click(cx, "folder-up");
         assert!(app.read_with(cx, |t, _| t.folder == storage::home()));
+        std::fs::write(stuff.join("copy"), vec![1; 2 << 20]).unwrap();
+        let dupes = |cx: &mut VisualTestContext| {
+            app.read_with(cx, |t, _| match &t.dupes {
+                Dupes::Found(groups) => groups.iter().map(|g| g.files.len()).collect::<Vec<_>>(),
+                _ => panic!("still scanning"),
+            })
+        };
+        click(cx, "find-dupes");
+        assert_eq!(dupes(cx), [2]);
+        click(cx, "trash-copy-0-0");
+        assert!(dupes(cx).is_empty() && !stuff.join("copy").exists() && stuff.join("inside/file").exists());
+        app.update(cx, |t, _| t.notice = None);
         click(cx, "scan");
         assert!(app.read_with(cx, |t, _| t.cleanup == Cleanup::Found && !t.cleaning.contains(&Leftover::Trash)));
         // What there is to find depends on the PC.
