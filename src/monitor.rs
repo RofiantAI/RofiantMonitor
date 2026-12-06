@@ -444,19 +444,26 @@ pub fn diagnose(samples: &[Sample], fahrenheit: bool) -> Diagnosis {
             }
         }
     }
-    let has_gpu = samples.iter().any(|s| s.gpu.is_some());
+    let missing = [
+        ("memory pressure", peak(samples, |s| s.stall.mem).is_none()),
+        ("disk pressure", peak(samples, |s| s.stall.io).is_none()),
+        ("processor temperature", peak(samples, |s| s.temp).is_none()),
+        ("graphics", peak(samples, |s| s.gpu.map(|g| g.busy)).is_none()),
+    ]
+    .into_iter()
+    .filter_map(|(name, missing)| missing.then_some(name))
+    .collect::<Vec<_>>();
     Diagnosis {
         cause: Cause::Unknown,
-        title: "Nothing looked overloaded".into(),
-        detail: format!(
-            "Memory, processor, disk{} looked fine for the last {} seconds.",
-            if has_gpu { ", heat and graphics card" } else { " and heat" },
-            samples.len()
-        ),
-        advice: format!(
-            "The cause could be {}. Check again right after it lags.",
-            if has_gpu { "your internet or the app itself" } else { "your internet, graphics card, or the app itself" }
-        ),
+        title: "No overload detected".into(),
+        detail: if samples.len() < 3 {
+            "Still collecting readings.".into()
+        } else if missing.is_empty() {
+            "No readings crossed the lag thresholds.".into()
+        } else {
+            format!("Too few readings to assess {}.", missing.join(", "))
+        },
+        advice: "Check again right after it lags.".into(),
         app: None,
     }
 }
@@ -537,6 +544,15 @@ mod tests {
         assert_eq!(result.cause, Cause::Processor);
         assert_eq!(result.app.as_deref(), Some("Compiler"));
         assert!(result.detail.contains("averaging 66%"));
+    }
+
+    #[test]
+    fn reports_unavailable_readings() {
+        let sample = Sample { mem_used: 100, mem_total: 100, ..Default::default() };
+        let result = diagnose(&[sample.clone(), sample.clone(), sample], false);
+        assert_eq!(result.cause, Cause::Unknown);
+        assert!(result.detail.contains("Too few readings to assess memory pressure"));
+        assert!(result.detail.contains("processor temperature"));
     }
 
     #[test]

@@ -507,7 +507,7 @@ impl Rofiant {
                 let recent: Vec<Sample> = self.history.iter().rev().take(5).rev().cloned().collect();
                 let status = match monitor::diagnose(&recent, self.settings.fahrenheit).cause {
                     _ if !ready => "Getting to know your PC",
-                    Unknown => "Running smoothly",
+                    Unknown => "No overload detected",
                     OneApp | Gpu => "Working hard",
                     Memory | Processor | Disk | Heat | GpuMemory => "Under strain",
                 };
