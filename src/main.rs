@@ -220,6 +220,8 @@ struct Rofiant {
     process_focus: FocusHandle,
     process_scroll: UniformListScrollHandle,
     logo: Arc<Image>,
+    /// Window managers handle minimizing and maximizing themselves.
+    window_manager: bool,
     installed: HashMap<String, apps::App>,
     page: Page,
     settings: Settings,
@@ -283,6 +285,7 @@ impl Rofiant {
                 ImageFormat::Png,
                 include_bytes!("../assets/logo.png").to_vec(),
             )),
+            window_manager: is_window_manager(&std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default()),
             installed: HashMap::new(),
             page: if settings.start_on_processes { Page::Processes } else { Page::Overview },
             history: VecDeque::new(),
@@ -517,8 +520,10 @@ impl Rofiant {
                     div().px(px(12.)).child(spinner("busy", MUTED, self.settings.animations)),
                 )
             })
-            .child(control("minimize", SECONDARY).on_click(|_, w, _| w.minimize_window()))
-            .child(control("maximize", SECONDARY).on_click(|_, w, _| w.zoom_window()))
+            .when(!self.window_manager, |d| {
+                d.child(control("minimize", SECONDARY).on_click(|_, w, _| w.minimize_window()))
+                    .child(control("maximize", SECONDARY).on_click(|_, w, _| w.zoom_window()))
+            })
             .child(
                 control("close", RED).on_click(cx.listener(|_, _, window, _| window.remove_window())),
             )
@@ -1716,6 +1721,16 @@ fn switch(id: impl Into<ElementId>, on: bool, slide: f32, tab: bool) -> Stateful
         .child(div().size(px(18.)).ml(px(16. * slide)).rounded_full().bg(rgb(if on { 0x000000 } else { 0xd6d6d6 })))
 }
 
+/// Full desktops are few and well known, so any other name is a window manager.
+fn is_window_manager(desktop: &str) -> bool {
+    const DESKTOPS: [&str; 17] = [
+        "gnome", "kde", "xfce", "x-cinnamon", "cinnamon", "mate", "lxqt", "lxde", "budgie", "pantheon", "unity",
+        "deepin", "dde", "cosmic", "enlightenment", "ukui", "tde",
+    ];
+    // Without a name there's no telling, so nothing is taken away.
+    !desktop.is_empty() && !desktop.split(':').any(|d| DESKTOPS.contains(&d.to_lowercase().as_str()))
+}
+
 fn resize_edge(p: Point<Pixels>, s: Size<Pixels>) -> Option<ResizeEdge> {
     let e = px(5.);
     let (l, r, t, b) = (p.x < e, p.x > s.width - e, p.y < e, p.y > s.height - e);
@@ -1887,6 +1902,16 @@ mod tests {
         for _ in 0..secs {
             cx.executor().advance_clock(Duration::from_secs(1));
             cx.run_until_parked();
+        }
+    }
+
+    #[test]
+    fn tells_window_managers_from_desktops() {
+        for wm in ["mango", "Hyprland", "sway:wlroots", "niri", "i3"] {
+            assert!(is_window_manager(wm), "{wm}");
+        }
+        for desktop in ["KDE", "ubuntu:GNOME", "Budgie:GNOME", "X-Cinnamon", "COSMIC", ""] {
+            assert!(!is_window_manager(desktop), "{desktop}");
         }
     }
 
