@@ -1,4 +1,5 @@
 mod apps;
+mod gpu;
 mod history;
 mod monitor;
 mod notify;
@@ -929,12 +930,10 @@ impl Rofiant {
             let share = g.mem_used as f32 / g.mem_total.max(1) as f32;
             // A fully used card is how games should run, so usage alone is never marked.
             meters.push(meter("Graphics", format!("{:.0}%{}", g.busy, heat(g.temp)), g.busy / 100., false));
-            meters.push(meter(
-                "Graphics memory",
-                filled(g.mem_used, g.mem_total),
-                share,
-                share >= 0.95,
-            ));
+            // Intel doesn't say, and most of its cards share the PC's memory anyway.
+            if g.mem_total > 0 {
+                meters.push(meter("Graphics memory", filled(g.mem_used, g.mem_total), share, share >= 0.95));
+            }
         }
         // Disks have no fixed top speed, so the bar compares with the busiest second lately.
         let disk_top = self.history.iter().map(|s| s.disk).max().unwrap_or(0).max(100 << 20) as f32;
@@ -2752,6 +2751,8 @@ mod tests {
             cx.bind_keys([KeyBinding::new("tab", Tab, None), KeyBinding::new("shift-tab", TabPrev, None)])
         });
         let (app, cx) = cx.add_window_view(Rofiant::new);
+        // Real lag during the test would cover the buttons with a message about it.
+        app.update(cx, |t, _| t.settings.notify_app = false);
         cx.run_until_parked();
         assert!(cx.debug_bounds("loading").is_some(), "shows a skeleton at first");
         wait(cx, 6);
@@ -2908,6 +2909,7 @@ mod tests {
             };
             t.events.clear();
             t.spotter = history::Spotter::new();
+            t.settings.notify_app = true;
             for _ in 0..8 {
                 t.tick(lag.clone(), t.procs.clone(), Instant::now(), cx);
             }
@@ -2920,6 +2922,7 @@ mod tests {
         assert!(alert(cx).is_some_and(|a| a.0.contains("hog was using the most")));
         click(cx, "alert-dismiss");
         assert!(alert(cx).is_none());
+        app.update(cx, |t, _| t.settings.notify_app = false);
         // It goes away by itself, even while another app is in use.
         app.update(cx, |t, _| (t.alert, t.active) = (Some(("hi".into(), 2)), false));
         wait(cx, 4);

@@ -64,6 +64,7 @@ pub struct Monitor {
     pressure: [Option<u64>; 3],
     disk_sectors: HashMap<String, u64>,
     process_starts: HashMap<Pid, u64>,
+    gpu: crate::gpu::Reader,
 }
 
 impl Monitor {
@@ -75,6 +76,7 @@ impl Monitor {
             pressure: [None; 3],
             disk_sectors: HashMap::new(),
             process_starts: HashMap::new(),
+            gpu: crate::gpu::Reader::new(),
         }
     }
 
@@ -153,7 +155,7 @@ impl Monitor {
                 .filter_map(|c| c.temperature())
                 .filter(|t| t.is_finite())
                 .reduce(f32::max),
-            gpu: read_gpu(Path::new("/sys/class/drm")),
+            gpu: self.gpu.read(),
             stall: Stall { cpu: stalls[0], mem: stalls[1], io: stalls[2] },
             apps: by_app(&procs),
         };
@@ -221,36 +223,7 @@ fn sector_delta(before: &HashMap<String, u64>, now: &HashMap<String, u64>) -> u6
         .sum()
 }
 
-/// The graphics card with the most memory, which skips the one built into the processor.
-// shortcut: AMD only, the files NVIDIA and Intel drivers offer differ. Add them when asked for.
-fn read_gpu(drm: &Path) -> Option<Gpu> {
-    fs::read_dir(drm)
-        .ok()?
-        .flatten()
-        // Monitors are listed here too, as card1-DP-1. They'd count the card twice.
-        .filter(|e| !e.file_name().to_string_lossy().contains('-'))
-        .filter_map(|e| {
-            let dev = e.path().join("device");
-            // Reading a sleeping laptop card would wake it and drain the battery.
-            if fs::read_to_string(dev.join("power/runtime_status")).is_ok_and(|s| s.trim() == "suspended") {
-                return None;
-            }
-            let temp = fs::read_dir(dev.join("hwmon"))
-                .into_iter()
-                .flatten()
-                .flatten()
-                .find_map(|h| number(&h.path().join("temp1_input")));
-            Some(Gpu {
-                busy: number(&dev.join("gpu_busy_percent"))? as f32,
-                mem_used: number(&dev.join("mem_info_vram_used"))?,
-                mem_total: number(&dev.join("mem_info_vram_total"))?,
-                temp: temp.map(|t| t as f32 / 1000.),
-            })
-        })
-        .max_by_key(|g| g.mem_total)
-}
-
-fn number(path: &Path) -> Option<u64> {
+pub fn number(path: &Path) -> Option<u64> {
     fs::read_to_string(path).ok()?.trim().parse().ok()
 }
 
@@ -456,14 +429,13 @@ pub fn pc_details() -> Vec<(&'static str, String)> {
     });
     let mut sys = System::new();
     sys.refresh_memory();
-    let gpu = read_gpu(Path::new("/sys/class/drm")).map(|g| bytes(g.mem_total));
     [
         ("System", System::long_os_version()),
         ("Kernel", System::kernel_version()),
         ("Desktop", std::env::var("XDG_CURRENT_DESKTOP").ok()),
         ("Processor", cpu),
         ("Memory", Some(bytes(sys.total_memory()))),
-        ("Graphics memory", gpu),
+        ("Graphics", Some(crate::gpu::names())),
     ]
     .into_iter()
     .filter_map(|(name, value)| Some((name, value.filter(|v| !v.is_empty())?)))

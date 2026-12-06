@@ -107,7 +107,7 @@ The first build takes a few minutes. After that, `./run.sh` starts quickly.
 | Desktop notifications | `notify-send`, from libnotify, and a notification app |
 | Emptying the trash | `gio`, from GLib |
 | Apps that open at login | A desktop that supports XDG autostart. Many tiling window managers don't by default. |
-| Graphics card readings | An AMD graphics card |
+| Graphics card readings | An AMD or Intel graphics card, or an NVIDIA card with NVIDIA's own driver |
 
 </details>
 
@@ -147,7 +147,7 @@ Detailed activity is kept in memory for one minute and is gone when you close th
 ## Good to know
 
 - **Linux only** for now.
-- **AMD graphics only.** NVIDIA and Intel cards aren't read yet.
+- **NVIDIA and Intel graphics are new** and haven't been tried on real cards yet. On Intel, Rofiant can only see use by your own apps, and not heat or graphics memory. On laptop battery power, it leaves power-saving NVIDIA cards alone.
 - **Ending a process can lose unsaved work.** Rofiant asks first unless you turn that off, and always asks before force closing.
 - **Paused apps stop responding** until you resume them, and may disconnect. Closing Rofiant's window resumes them. If Rofiant was killed instead, reopen it and click Resume.
 - **Emptying the trash is permanent**, and includes trash on connected drives.
@@ -168,6 +168,7 @@ cargo test
 | `src/monitor.rs` | Reading your PC's activity and working out why it lagged |
 | `src/optimize.rs` | Power mode, login apps and disk space |
 | `src/apps.rs` | App names and icons |
+| `src/gpu.rs` | Reading your graphics card |
 | `src/history.rs` | Noticing and saving slowdowns |
 | `src/notify.rs` | Desktop notifications |
 | `src/settings.rs` | Saving your settings |
