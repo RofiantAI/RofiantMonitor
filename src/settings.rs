@@ -1,4 +1,4 @@
-use std::{fs, io, path::PathBuf};
+use std::{fs, io::{self, Write}, path::PathBuf};
 
 macro_rules! settings {
     ($($key:ident: $kind:ty = $default:expr,)*) => {
@@ -60,8 +60,13 @@ pub fn load() -> Settings {
 pub fn save(s: &Settings) -> Result<(), String> {
     let write = || -> io::Result<()> {
         let path = path().ok_or(io::ErrorKind::NotFound)?;
-        fs::create_dir_all(path.parent().ok_or(io::ErrorKind::NotFound)?)?;
-        fs::write(path, format(s))
+        let directory = path.parent().ok_or(io::ErrorKind::NotFound)?;
+        fs::create_dir_all(directory)?;
+        let mut file = tempfile::NamedTempFile::new_in(directory)?;
+        file.write_all(format(s).as_bytes())?;
+        file.as_file().sync_all()?;
+        file.persist(path)?;
+        Ok(())
     };
     write().map_err(|e| format!("Couldn't save your settings: {e}"))
 }
