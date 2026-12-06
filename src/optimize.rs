@@ -6,8 +6,6 @@ pub struct State {
     pub modes: Vec<String>,
     pub mode: String,
     pub startup: Vec<Startup>,
-    pub trash: u64,
-    pub thumbnails: u64,
     pub checks: Vec<Check>,
     /// Boot time as systemd words it, and what took longest.
     pub boot: String,
@@ -41,12 +39,10 @@ pub fn load() -> State {
         modes,
         mode,
         startup: startup_apps(),
-        trash: trash_dir().map_or(0, |p| size(&p)),
-        thumbnails: thumbnail_dir().map_or(0, |p| size(&p)),
     }
 }
 
-fn run(cmd: &str, args: &[&str]) -> Result<String, String> {
+pub fn run(cmd: &str, args: &[&str]) -> Result<String, String> {
     let out = Command::new(cmd).args(args).env("LC_ALL", "C").output().map_err(|e| format!("{cmd}: {e}"))?;
     if out.status.success() {
         Ok(String::from_utf8_lossy(&out.stdout).into_owned())
@@ -359,36 +355,6 @@ pub fn xdg(var: &str, fallback: &str) -> Option<PathBuf> {
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
         .or_else(|| env::home_dir().filter(|h| h.is_absolute()).map(|h| h.join(fallback)))
-}
-
-fn trash_dir() -> Option<PathBuf> {
-    Some(xdg("XDG_DATA_HOME", ".local/share")?.join("Trash/files"))
-}
-
-fn thumbnail_dir() -> Option<PathBuf> {
-    Some(xdg("XDG_CACHE_HOME", ".cache")?.join("thumbnails"))
-}
-
-fn size(path: &Path) -> u64 {
-    let Ok(entries) = fs::read_dir(path) else { return 0 };
-    entries
-        .flatten()
-        .filter_map(|e| Some((e.path(), e.metadata().ok()?)))
-        // DirEntry::metadata doesn't follow links, so this can't leave the folder.
-        .map(|(p, m)| if m.is_dir() { size(&p) } else { m.len() })
-        .sum()
-}
-
-pub fn empty_trash() -> Result<(), String> {
-    run("gio", &["trash", "--empty"]).map(drop)
-}
-
-pub fn clear_thumbnails() -> Result<(), String> {
-    let dir = thumbnail_dir().ok_or("Couldn't find your cache folder.")?;
-    match fs::remove_dir_all(dir) {
-        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e.to_string()),
-        _ => Ok(()),
-    }
 }
 
 fn startup_apps() -> Vec<Startup> {

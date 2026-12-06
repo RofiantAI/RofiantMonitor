@@ -5,6 +5,7 @@ mod monitor;
 mod notify;
 mod optimize;
 mod settings;
+mod storage;
 mod update;
 
 use gpui::{
@@ -17,7 +18,7 @@ use gpui::{
 use monitor::{Diagnosis, Monitor, Proc, Sample, WINDOW, bytes};
 use settings::Settings;
 use update::Update;
-use std::{borrow::Cow, cmp::Reverse, collections::{BTreeMap, HashMap, HashSet, VecDeque}, sync::{Arc, atomic::{AtomicBool, AtomicU32, Ordering::Relaxed}}, time::{Duration, Instant}};
+use std::{borrow::Cow, cmp::Reverse, collections::{BTreeMap, HashMap, HashSet, VecDeque}, path::PathBuf, sync::{Arc, atomic::{AtomicBool, AtomicU32, Ordering::Relaxed}}, time::{Duration, Instant}};
 use sysinfo::Pid;
 
 actions!(rofiant, [Tab, TabPrev]);
@@ -103,6 +104,9 @@ impl AssetSource for Icons {
             "processes" => r#"<path d="M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01"/>"#,
             "history" => r#"<path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5M12 7v5l4 2"/>"#,
             "optimize" => r#"<path d="M13 2 3 14h9l-1 8 10-12h-9l1-8z"/>"#,
+            "storage" => r#"<path d="M10 16h.01M6 16h.01M21.946 12.013H2.054M2.212 11.577a2 2 0 0 0-.212.896V18a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-5.527a2 2 0 0 0-.212-.896L18.55 5.11A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/>"#,
+            "folder" => r#"<path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/>"#,
+            "file" => r#"<path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/>"#,
             "settings" => r#"<path d="M21 4h-7M10 4H3M21 12h-9M8 12H3M21 20h-5M12 20H3M14 2v4M8 10v4M16 18v4"/>"#,
             "about" => r#"<circle cx="12" cy="12" r="10"/><path d="M12 16v-4M12 8h.01"/>"#,
             "sidebar" => r#"<rect width="18" height="18" x="3" y="3" rx="2"/><path d="M9 3v18"/>"#,
@@ -134,6 +138,7 @@ enum Page {
     Processes,
     History,
     Optimize,
+    Storage,
     Settings,
     About,
 }
@@ -160,8 +165,7 @@ impl Sort {
 #[derive(Clone)]
 enum Confirm {
     End(Proc, bool),
-    Trash,
-    Thumbnails,
+    Clear(storage::Leftover),
     Reset,
     History,
     Welcome,
@@ -311,6 +315,11 @@ struct Rofiant {
     last_desktop: Option<Instant>,
     /// Held while a game is open.
     fastest: Option<optimize::Fastest>,
+    storage: Option<storage::State>,
+    /// The folder being looked through, and what's in it once that's known.
+    folder: PathBuf,
+    items: Option<Vec<storage::Item>>,
+    big_files: Vec<storage::Item>,
 }
 
 impl Rofiant {
@@ -385,6 +394,10 @@ impl Rofiant {
             alert: None,
             last_desktop: None,
             fastest: None,
+            storage: None,
+            folder: storage::home(),
+            items: None,
+            big_files: Vec::new(),
             motion: Motion {
                 page: (if settings.start_on_processes { Page::Processes } else { Page::Overview }, None),
                 sidebar: (settings.sidebar_open, None),
@@ -489,6 +502,10 @@ impl Rofiant {
         if page == Page::Optimize {
             self.work(|| Ok(()), cx);
         }
+        if page == Page::Storage {
+            self.tidy(|| Ok(()), cx);
+            self.look_in(self.folder.clone(), cx);
+        }
         cx.notify();
     }
 
@@ -553,6 +570,45 @@ impl Rofiant {
         cx.notify();
     }
 
+    /// Like `work`, for the Storage page.
+    fn tidy(&mut self, job: impl FnOnce() -> Result<(), String> + Send + 'static, cx: &mut Context<Self>) {
+        self.busy = true;
+        cx.spawn(async move |this, cx| {
+            let (result, state) = cx.background_spawn(async move { (job(), storage::load()) }).await;
+            let _ = this.update(cx, |t, cx| {
+                t.busy = false;
+                t.storage = Some(state);
+                if let Err(e) = result {
+                    t.notice = Some(e.into());
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn look_in(&mut self, folder: PathBuf, cx: &mut Context<Self>) {
+        self.folder = folder.clone();
+        self.items = None;
+        cx.spawn(async move |this, cx| {
+            let place = folder.clone();
+            let (items, files) = cx.background_spawn(async move { storage::scan(&place) }).await;
+            let _ = this.update(cx, |t, cx| {
+                // Another folder may have been opened since.
+                if t.folder == folder {
+                    t.items = Some(items);
+                    if folder == storage::home() {
+                        t.big_files = files;
+                    }
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
     fn ask(&mut self, what: Confirm, window: &mut Window, cx: &mut Context<Self>) {
         self.confirm = Some(what);
         window.focus(&self.focus);
@@ -575,7 +631,7 @@ impl Rofiant {
                 }
                 Err(e) => self.notice = Some(e.into()),
             },
-            Some(Confirm::Trash) => self.work(optimize::empty_trash, cx),
+            Some(Confirm::Clear(what)) => self.tidy(move || what.clear(), cx),
             Some(Confirm::History) => {
                 self.events.clear();
                 if let Err(e) = history::save(&mut self.events) {
@@ -583,7 +639,6 @@ impl Rofiant {
                 }
             }
             Some(Confirm::Reset) => self.change(|s| *s = Settings::default(), cx),
-            Some(Confirm::Thumbnails) => self.work(optimize::clear_thumbnails, cx),
             // Saving is also what stops it from showing again.
             Some(Confirm::Welcome) => self.change(|_| (), cx),
             None => {}
@@ -786,6 +841,7 @@ impl Rofiant {
             .child(item(Page::Processes, "processes", "Processes"))
             .child(item(Page::History, "history", "History"))
             .child(item(Page::Optimize, "optimize", "Optimize"))
+            .child(item(Page::Storage, "storage", "Storage"))
             .child(div().flex_1())
             .child(item(Page::Settings, "settings", "Settings"))
             .child(item(Page::About, "about", "About").mb(px(8.)))
@@ -1785,36 +1841,133 @@ impl Rofiant {
                 );
         }
 
-        out.child(section("Disk space"))
-            .child(
-                card()
-                    .child(row(
-                        "Trash",
-                        bytes(o.trash),
-                        self.button("trash", "Empty", Kind::Outline).on_click(cx.listener(
-                            |t, _, window, cx| t.ask(Confirm::Trash, window, cx),
-                        )),
-                    ))
-                    .child(
-                        row(
-                            "Picture previews",
-                            bytes(o.thumbnails),
-                            self.button("thumbs", "Clear", Kind::Outline).on_click(cx.listener(
-                                |t, _, window, cx| t.ask(Confirm::Thumbnails, window, cx),
-                            )),
-                        )
-                        .border_t_1()
-                        .border_color(rgb(BORDER)),
-                    ),
-            )
+        out.into_any_element()
+    }
+
+    fn storage_page(&self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(state) = &self.storage else {
+            let shapes = div().flex().flex_col().gap(px(24.)).children((0..3).map(|_| bone(320., 20.)));
+            return page().child(skeleton(shapes, self.settings.animations)).into_any_element();
+        };
+        let line = |i: usize, d: Div| d.when(i > 0, |d| d.border_t_1().border_color(rgb(BORDER)));
+        let amount = |size: u64| div().flex_none().text_size(px(13.)).text_color(rgb(MUTED)).child(bytes(size));
+        let name = |path: &std::path::Path| {
+            path.file_name().map_or(path.display().to_string(), |n| n.to_string_lossy().into_owned())
+        };
+        let home = storage::home();
+
+        let mut out = page().child(section("Space used")).child(
+            card().p(px(16.)).gap(px(16.)).children(state.drives.iter().map(|&(name, used, total)| {
+                let share = used as f32 / total.max(1) as f32;
+                meter(name, format!("{} of {}", bytes(used), bytes(total)), share, share >= 0.9)
+            })),
+        );
+
+        out = out
+            .child(section("Safe to clear"))
+            .child(card().children(state.leftovers.iter().enumerate().map(|(i, (what, size))| {
+                let what = *what;
+                let label = if what == storage::Leftover::Trash { "Empty" } else { "Clear" };
+                let detail = if size.is_empty() { "Left behind by apps you removed or updated".to_string() } else { size.clone() };
+                let clear = self
+                    .button(("clear", i), label, Kind::Outline)
+                    .on_click(cx.listener(move |t, _, window, cx| t.ask(Confirm::Clear(what), window, cx)));
+                line(i, row(what.title(), detail, clear))
+            })))
             .child(
                 div()
                     .px(px(4.))
                     .text_size(px(12.))
                     .text_color(rgb(MUTED))
                     .child("Clearing space only speeds up your PC if the disk is almost full."),
-            )
-            .into_any_element()
+            );
+
+        let place = if self.folder == home { "Your home folder".to_string() } else { name(&self.folder) };
+        let up = self.folder.parent().filter(|_| self.folder != home).map(|p| p.to_path_buf());
+        let folder = self.folder.clone();
+        let head = div()
+            .flex()
+            .gap(px(8.))
+            .children(up.map(|up| {
+                self.button("folder-up", "Back", Kind::Outline)
+                    .on_click(cx.listener(move |t, _, _, cx| t.look_in(up.clone(), cx)))
+            }))
+            .child(
+                self.button("folder-show", "Open folder", Kind::Outline)
+                    .on_click(cx.listener(move |_, _, _, cx| cx.open_with_system(&folder))),
+            );
+        let mut list = card().child(row(place, "", head));
+        match &self.items {
+            None => {
+                list = list.child(
+                    line(1, div())
+                        .p(px(16.))
+                        .flex()
+                        .items_center()
+                        .gap(px(12.))
+                        .text_size(px(13.))
+                        .text_color(rgb(MUTED))
+                        .child(spinner("looking", MUTED, self.settings.animations))
+                        .child("Adding everything up. This can take a minute."),
+                )
+            }
+            Some(items) if items.is_empty() => {
+                list = list
+                    .child(line(1, div()).p(px(16.)).text_size(px(13.)).text_color(rgb(MUTED)).child("Nothing big in here."))
+            }
+            Some(items) => {
+                let most = items[0].size.max(1);
+                list = list.children(items.iter().enumerate().map(|(i, item)| {
+                    let share = item.size as f32 / most as f32;
+                    let path = item.path.clone();
+                    line(1, div())
+                        .id(("item", i))
+                        .debug_selector(move || format!("item-{i}"))
+                        .flex()
+                        .items_center()
+                        .gap(px(12.))
+                        .px(px(16.))
+                        .h(px(44.))
+                        .text_size(px(14.))
+                        .child(icon(if item.folder { "folder" } else { "file" }, 16., MUTED))
+                        .child(div().flex_1().min_w_0().truncate().child(name(&item.path)))
+                        .child(
+                            div().w(px(140.)).h(px(6.)).flex_none().rounded_full().bg(rgb(BORDER)).child(
+                                div().h_full().rounded_full().bg(rgb(BRAND)).w(gpui::relative(share)),
+                            ),
+                        )
+                        .child(amount(item.size).w(px(76.)).flex().justify_end())
+                        .child(icon("closed", 14., if item.folder { MUTED } else { 0x2b2b2b }))
+                        .when(item.folder, |d| {
+                            d.cursor_pointer()
+                                .hover(|s| s.bg(rgb(0x363636)))
+                                .when(self.confirm.is_none(), |d| d.tab_index(0).focus(|s| focus_ring(s, RING)))
+                                .on_click(cx.listener(move |t, _, _, cx| t.look_in(path.clone(), cx)))
+                        })
+                }));
+            }
+        }
+        out = out.child(section("What's using it")).child(list);
+
+        if !state.games.is_empty() {
+            out = out.child(section("Steam games")).child(card().children(
+                state.games.iter().take(10).enumerate().map(|(i, (name, size))| line(i, row(name.clone(), "", amount(*size)))),
+            ));
+        }
+        if !self.big_files.is_empty() {
+            out = out.child(section("Biggest files")).child(card().children(self.big_files.iter().enumerate().map(
+                |(i, file)| {
+                    let path = file.path.clone();
+                    let place = path.parent().and_then(|p| p.strip_prefix(&home).ok()).map(|p| p.display().to_string());
+                    let show = div().flex().flex_none().items_center().gap(px(16.)).child(amount(file.size)).child(
+                        self.button(("show-file", i), "Show", Kind::Outline)
+                            .on_click(cx.listener(move |_, _, _, cx| cx.reveal_path(&path))),
+                    );
+                    line(i, row(name(&file.path), place.unwrap_or_default(), show))
+                },
+            )));
+        }
+        out.into_any_element()
     }
 
     fn switch(
@@ -2273,11 +2426,10 @@ impl Rofiant {
                 "It gets no chance to save. Unsaved work will be lost.",
                 "Force close",
             ),
-            Confirm::Trash => (
-                "Empty the trash?".into(),
-                "This permanently deletes everything in it, including trash on connected drives.",
-                "Empty trash",
-            ),
+            Confirm::Clear(what) => {
+                let (title, detail) = what.question();
+                (title.into(), detail, if *what == storage::Leftover::Trash { "Empty trash" } else { "Clear" })
+            }
             Confirm::History => (
                 "Clear your history?".into(),
                 "This removes every slowdown on the list. It can't be undone.",
@@ -2287,11 +2439,6 @@ impl Rofiant {
                 "Reset all settings?".into(),
                 "Everything on this page goes back to how it started.",
                 "Reset settings",
-            ),
-            Confirm::Thumbnails => (
-                "Clear picture previews?".into(),
-                "Your pictures stay. Previews are made again when you open a folder.",
-                "Clear previews",
             ),
             Confirm::Welcome => unreachable!("has its own design"),
         };
@@ -2610,6 +2757,7 @@ impl Render for Rofiant {
             Page::Processes => self.processes(window, cx),
             Page::History => self.history_page(cx),
             Page::Optimize => self.optimize(cx),
+            Page::Storage => self.storage_page(cx),
             Page::Settings => self.settings_page(cx),
             Page::About => self.about_page(cx),
         };
@@ -3011,12 +3159,21 @@ mod tests {
         cx.simulate_resize(size(gpui::px(1200.), gpui::px(3000.)));
         click(cx, "Optimize");
         assert!(app.read_with(cx, |t, _| t.opt.as_ref().is_some_and(|o| !o.checks.is_empty()) && !t.busy));
-        for button in ["trash", "thumbs"] {
+        // Something to find on the Storage page.
+        let stuff = storage::home().join("stuff");
+        std::fs::create_dir_all(stuff.join("inside")).unwrap();
+        std::fs::write(stuff.join("inside/file"), vec![1; 2 << 20]).unwrap();
+        click(cx, "Storage");
+        click(cx, "item-0");
+        assert!(app.read_with(cx, |t, _| t.folder == stuff && t.items.as_ref().is_some_and(|i| i.len() == 1)));
+        click(cx, "folder-up");
+        assert!(app.read_with(cx, |t, _| t.folder == storage::home()));
+        for button in ["clear-0", "clear-1"] {
             click(cx, button);
             assert!(app.read_with(cx, |t, _| t.confirm.is_some()));
             // Behind the dialog, the sidebar must not respond.
             click(cx, "Overview");
-            assert!(app.read_with(cx, |t, _| t.page == Page::Optimize));
+            assert!(app.read_with(cx, |t, _| t.page == Page::Storage));
             click(cx, "cancel");
         }
         click(cx, "Overview");

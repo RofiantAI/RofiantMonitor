@@ -39,7 +39,8 @@ Try the fix, click **I tried that**, and Rofiant checks again.
 | **Overview** | See how your PC is doing, which apps are using the most, and why it lagged |
 | **Processes** | Search, sort, pause and end what's running |
 | **History** | Look back at slowdowns Rofiant noticed by itself, and which app was using the most. It can notify you about them too. |
-| **Optimize** | Check for settings slowing your PC down (like memory, screen and processor speed), change the power mode, switch to the fastest one while you play games, see what delays startup, choose which apps open at login, and free up disk space |
+| **Optimize** | Check for settings slowing your PC down (like memory, screen and processor speed), change the power mode, switch to the fastest one while you play games, see what delays startup, and choose which apps open at login |
+| **Storage** | See what's using your disk space, and clear what's safe to |
 | **Settings** | Pick a light or dark theme, make everything bigger, and choose what each page shows |
 
 There's no "RAM booster" or registry cleaner here. Every button does what it says.
@@ -179,7 +180,8 @@ cargo test
 |---|---|
 | `src/main.rs` | The interface |
 | `src/monitor.rs` | Reading your PC's activity and working out why it lagged |
-| `src/optimize.rs` | Power mode, login apps and disk space |
+| `src/optimize.rs` | Checkup, power mode and login apps |
+| `src/storage.rs` | Disk space |
 | `src/apps.rs` | App names and icons |
 | `src/gpu.rs` | Reading your graphics card |
 | `src/history.rs` | Noticing and saving slowdowns |
