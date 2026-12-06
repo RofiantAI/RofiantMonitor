@@ -355,3 +355,40 @@ mod tests {
         assert!(parse_modes("").0.is_empty());
     }
 }
+/// Rofiant's own entry in the list of apps that open at login.
+fn login_entry() -> Option<PathBuf> {
+    let config = if cfg!(test) {
+        // Tests must not change what opens on the developer's own PC.
+        env::temp_dir().join(format!("rofiant-test-{}", std::process::id()))
+    } else {
+        xdg("XDG_CONFIG_HOME", ".config")?
+    };
+    Some(config.join("autostart/ca.rofiant.performance.desktop"))
+}
+
+pub fn opens_at_login() -> bool {
+    let off = |text: &str| {
+        main_group(text).any(|e| e == ("Hidden", "true") || e == ("X-GNOME-Autostart-enabled", "false"))
+    };
+    login_entry().and_then(|p| fs::read_to_string(p).ok()).is_some_and(|text| !off(&text))
+}
+
+pub fn open_at_login(on: bool) -> Result<(), String> {
+    let path = login_entry().ok_or("Couldn't find your settings folder.")?;
+    let write = || -> io::Result<()> {
+        if !on {
+            return fs::remove_file(&path);
+        }
+        // A percent sign has a meaning of its own here.
+        let program = crate::update::program().map_err(io::Error::other)?.display().to_string().replace('%', "%%");
+        fs::create_dir_all(path.parent().ok_or(io::ErrorKind::NotFound)?)?;
+        fs::write(
+            &path,
+            format!(
+                "[Desktop Entry]\nType=Application\nName=Rofiant\nExec=\"{program}\"\nIcon=ca.rofiant.performance\n"
+            ),
+        )
+    };
+    write().map_err(|e| format!("Couldn't change what opens at login: {e}"))
+}
+

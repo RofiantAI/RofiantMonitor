@@ -80,7 +80,7 @@ pub fn launch() -> Result<(), String> {
 }
 
 /// Where this copy is installed.
-fn program() -> Result<PathBuf, String> {
+pub fn program() -> Result<PathBuf, String> {
     if let Some(file) = appimage() {
         return Ok(file);
     }

@@ -55,7 +55,7 @@ impl Spotter {
     }
 }
 
-fn path() -> Option<PathBuf> {
+pub fn path() -> Option<PathBuf> {
     if cfg!(test) {
         // Tests must not change the developer's own history.
         return Some(std::env::temp_dir().join(format!("rofiant-test-{}", std::process::id())).join("history"));

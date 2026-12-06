@@ -164,6 +164,7 @@ enum Confirm {
     Thumbnails,
     Reset,
     History,
+    Welcome,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -372,7 +373,7 @@ impl Rofiant {
             recheck: None,
             opt: None,
             busy: false,
-            confirm: None,
+            confirm: settings::first_time().then_some(Confirm::Welcome),
             notice: None,
             events: history::load(),
             spotter: history::Spotter::new(),
@@ -565,13 +566,20 @@ impl Rofiant {
             }
             Some(Confirm::Reset) => self.change(|s| *s = Settings::default(), cx),
             Some(Confirm::Thumbnails) => self.work(optimize::clear_thumbnails, cx),
+            // Saving is also what stops it from showing again.
+            Some(Confirm::Welcome) => self.change(|_| (), cx),
             None => {}
         }
         cx.notify();
     }
 
     fn on_key(&mut self, e: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
-        if e.keystroke.key == "escape" && self.confirm.take().is_some() {
+        if e.keystroke.key != "escape" {
+            return;
+        }
+        if matches!(self.confirm, Some(Confirm::Welcome)) {
+            self.confirmed(cx);
+        } else if self.confirm.take().is_some() {
             cx.notify();
         }
     }
@@ -1779,6 +1787,78 @@ impl Rofiant {
             .into_any_element()
     }
 
+    fn switch(
+        &self,
+        id: &'static str,
+        on: bool,
+        tab: bool,
+        cx: &Context<Self>,
+        flip: impl Fn(&mut Self, &mut Context<Self>) + 'static,
+    ) -> Stateful<Div> {
+        let moved = match self.motion.flip {
+            Some((last, _)) if last == id => self.motion.now.flip,
+            _ => 1.,
+        };
+        switch(id, on, if on { moved } else { 1. - moved }, tab)
+            .debug_selector(move || id.into())
+            .on_click(cx.listener(move |t, _, _, cx| {
+                t.motion.flip = Some((id, Instant::now()));
+                flip(t, cx);
+            }))
+    }
+
+    fn login_row(&self, id: &'static str, tab: bool, cx: &Context<Self>) -> Div {
+        let on = optimize::opens_at_login();
+        let detail = if self.window_manager {
+            "Your window manager may need setting up to allow this"
+        } else {
+            "So it's already running when your PC lags"
+        };
+        let flip = self.switch(id, on, tab, cx, move |t, cx| {
+            if let Err(e) = optimize::open_at_login(!on) {
+                t.notice = Some(e.into());
+            }
+            cx.notify();
+        });
+        row("Open when I log in", detail, flip)
+    }
+
+    fn welcome(&self, cx: &mut Context<Self>) -> Div {
+        let notify = self.settings.notify_app || self.settings.notify_desktop;
+        let flip = self.switch("welcome-notify", notify, true, cx, move |t, cx| {
+            t.change(|s| (s.notify_app, s.notify_desktop) = (!notify, !notify), cx)
+        });
+        card()
+            .w(px(440.))
+            .p(px(24.))
+            .child(img(self.big_logo.clone()).size(px(56.)).rounded(px(14.)))
+            .child(
+                div().mt(px(16.)).text_size(px(20.)).font_weight(FontWeight::SEMIBOLD).child("Welcome to Rofiant"),
+            )
+            .child(div().mt(px(6.)).text_size(px(14.)).text_color(rgb(MUTED)).child(
+                "When your PC lags, click Find out why it lagged. Rofiant remembers the last minute, as long as it's open.",
+            ))
+            .child(
+                div()
+                    .mt(px(20.))
+                    .rounded(px(12.))
+                    .border_1()
+                    .border_color(rgb(BORDER))
+                    .child(self.login_row("welcome-login", true, cx))
+                    .child(
+                        row("Notify me about slowdowns", "You can change both in Settings", flip)
+                            .border_t_1()
+                            .border_color(rgb(BORDER)),
+                    ),
+            )
+            .child(
+                div().mt(px(20.)).flex().justify_end().child(
+                    button("get-started", "Get started", Kind::Primary, true)
+                        .on_click(cx.listener(|t, _, _, cx| t.confirmed(cx))),
+                ),
+            )
+    }
+
     fn settings_page(&self, cx: &mut Context<Self>) -> AnyElement {
         let s = &self.settings;
         let choice = |options: &[(&'static str, usize)], now: usize, set: fn(&mut Settings, usize)| {
@@ -1790,16 +1870,7 @@ impl Rofiant {
             )
         };
         let toggle = |id: &'static str, on: bool, set: fn(&mut Settings, bool)| {
-            let moved = match self.motion.flip {
-                Some((last, _)) if last == id => self.motion.now.flip,
-                _ => 1.,
-            };
-            switch(id, on, if on { moved } else { 1. - moved }, self.confirm.is_none())
-                .debug_selector(move || id.into())
-                .on_click(cx.listener(move |t, _, _, cx| {
-                    t.motion.flip = Some((id, Instant::now()));
-                    t.change(|s| set(s, !on), cx)
-                }))
+            self.switch(id, on, self.confirm.is_none(), cx, move |t, cx| t.change(|s| set(s, !on), cx))
         };
         let group = |rows: Vec<Div>| {
             card().children(rows.into_iter().enumerate().map(|(i, r)| {
@@ -1916,6 +1987,7 @@ impl Rofiant {
             ]))
             .child(section("Rofiant"))
             .child(group(vec![
+                self.login_row("login", self.confirm.is_none(), cx),
                 self.update_row(cx),
                 row(
                     "Check automatically",
@@ -2143,6 +2215,23 @@ impl Rofiant {
     }
 
     fn dialog(&self, what: &Confirm, cx: &mut Context<Self>) -> impl IntoElement {
+        let content = match what {
+            Confirm::Welcome => self.welcome(cx),
+            _ => self.question(what, cx),
+        };
+        div()
+            .absolute()
+            .inset_0()
+            .occlude()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(rgba(0x00000099))
+            .opacity(self.motion.now.dialog)
+            .child(content.relative().top(px(8. * (1. - self.motion.now.dialog))))
+    }
+
+    fn question(&self, what: &Confirm, cx: &mut Context<Self>) -> Div {
         let (title, detail, yes) = match what {
             Confirm::End(p, false) => (
                 format!("End {} (PID {})?", p.name, p.pid),
@@ -2174,40 +2263,28 @@ impl Rofiant {
                 "Your pictures stay. Previews are made again when you open a folder.",
                 "Clear previews",
             ),
+            Confirm::Welcome => unreachable!("has its own design"),
         };
-        div()
-            .absolute()
-            .inset_0()
-            .occlude()
-            .flex()
-            .items_center()
-            .justify_center()
-            .bg(rgba(0x00000099))
-            .opacity(self.motion.now.dialog)
+        card()
+            .w(px(340.))
+            .p(px(16.))
+            .child(div().text_size(px(14.)).font_weight(FontWeight::MEDIUM).child(title))
+            .child(div().mt(px(4.)).text_size(px(13.)).text_color(rgb(MUTED)).child(detail))
             .child(
-                card()
-                    .relative()
-                    .top(px(8. * (1. - self.motion.now.dialog)))
-                    .w(px(340.))
-                    .p(px(16.))
-                    .child(div().text_size(px(14.)).font_weight(FontWeight::MEDIUM).child(title))
-                    .child(div().mt(px(4.)).text_size(px(13.)).text_color(rgb(MUTED)).child(detail))
+                div()
+                    .mt(px(16.))
+                    .flex()
+                    .justify_end()
+                    .gap(px(8.))
+                    .child(button("cancel", "Cancel", Kind::Ghost, true).on_click(
+                        cx.listener(|t, _, _, cx| {
+                            t.confirm = None;
+                            cx.notify();
+                        }),
+                    ))
                     .child(
-                        div()
-                            .mt(px(16.))
-                            .flex()
-                            .justify_end()
-                            .gap(px(8.))
-                            .child(button("cancel", "Cancel", Kind::Ghost, true).on_click(
-                                cx.listener(|t, _, _, cx| {
-                                    t.confirm = None;
-                                    cx.notify();
-                                }),
-                            ))
-                            .child(
-                                button("confirm", yes, Kind::Destructive, true)
-                                    .on_click(cx.listener(|t, _, _, cx| t.confirmed(cx))),
-                            ),
+                        button("confirm", yes, Kind::Destructive, true)
+                            .on_click(cx.listener(|t, _, _, cx| t.confirmed(cx))),
                     ),
             )
     }
@@ -2757,7 +2834,20 @@ mod tests {
         cx.update(|cx| {
             cx.bind_keys([KeyBinding::new("tab", Tab, None), KeyBinding::new("shift-tab", TabPrev, None)])
         });
+        // Left over from a test that happened to have the same number.
+        let _ = std::fs::remove_dir_all(std::env::temp_dir().join(format!("rofiant-test-{}", std::process::id())));
         let (app, cx) = cx.add_window_view(Rofiant::new);
+        assert!(settings::first_time() && !optimize::opens_at_login());
+        click(cx, "welcome-login");
+        assert!(optimize::opens_at_login());
+        click(cx, "welcome-login");
+        assert!(!optimize::opens_at_login());
+        assert!(settings::first_time(), "nothing to save yet");
+        click(cx, "welcome-notify");
+        assert!(app.read_with(cx, |t, _| !t.settings.notify_app && !t.settings.notify_desktop));
+        click(cx, "welcome-notify");
+        click(cx, "get-started");
+        assert!(app.read_with(cx, |t, _| t.confirm.is_none()) && !settings::first_time());
         // Real lag during the test would cover the buttons with a message about it.
         app.update(cx, |t, _| t.settings.notify_app = false);
         cx.run_until_parked();

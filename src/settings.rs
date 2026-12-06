@@ -57,6 +57,11 @@ fn path() -> Option<PathBuf> {
     Some(crate::optimize::xdg("XDG_CONFIG_HOME", ".config")?.join("rofiant-monitor/settings"))
 }
 
+/// Whether Rofiant hasn't been used on this PC before.
+pub fn first_time() -> bool {
+    !path().is_some_and(|p| p.exists()) && !crate::history::path().is_some_and(|p| p.exists())
+}
+
 pub fn load() -> Settings {
     path().and_then(|p| fs::read_to_string(p).ok()).map_or_else(Settings::default, |t| parse(&t))
 }
