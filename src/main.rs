@@ -376,11 +376,9 @@ impl Rofiant {
             self.history.pop_front();
         }
         self.procs = procs;
+        // Counts down in the background too: on a tiled desktop it's often in view but not in use.
+        self.alert = self.alert.take().filter(|a| a.1 > 1).map(|(text, left)| (text, left - 1));
         self.spot(cx);
-        // Time only counts while someone's here to read it.
-        if self.active {
-            self.alert = self.alert.take().filter(|a| a.1 > 1).map(|(text, left)| (text, left - 1));
-        }
         let (seen, since) = &self.motion.notice;
         if self.active && *seen == self.notice && since.is_some_and(|s| s.elapsed() > NOTICE_TIME) {
             self.notice = None;
@@ -2453,7 +2451,20 @@ impl Render for Rofiant {
                             ),
                     ),
             )
-            .when_some(self.alert.clone(), |d, (text, _)| {
+            .when_some(self.alert.clone(), |d, (text, left)| {
+                let part = |seconds: f32| gpui::relative(seconds / ALERT_SECS as f32);
+                let time = div().h_full().rounded_full().bg(rgb(HOT)).w(part(left as f32));
+                let time = if self.settings.animations {
+                    // Glides through one second, then waits for the next one to be counted.
+                    time.with_animation(
+                        ("alert-time", left),
+                        Animation::new(Duration::from_secs(1)),
+                        move |d, t| d.w(part(left as f32 - t)),
+                    )
+                    .into_any_element()
+                } else {
+                    time.into_any_element()
+                };
                 d.child(
                     card()
                         .absolute()
@@ -2491,7 +2502,8 @@ impl Render for Rofiant {
                                         cx.notify();
                                     }),
                                 )),
-                        ),
+                        )
+                        .child(div().mt(px(14.)).h(px(3.)).rounded_full().bg(rgb(BORDER)).child(time)),
                 )
             })
             .children(self.update_toast(cx))
@@ -2756,13 +2768,11 @@ mod tests {
         assert!(alert(cx).is_some_and(|a| a.0.contains("hog was using the most")));
         click(cx, "alert-dismiss");
         assert!(alert(cx).is_none());
-        // It goes away by itself, but not before anyone's there to see it.
+        // It goes away by itself, even while another app is in use.
         app.update(cx, |t, _| (t.alert, t.active) = (Some(("hi".into(), 2)), false));
         wait(cx, 4);
-        assert!(alert(cx).is_some());
-        app.update(cx, |t, _| t.active = true);
-        wait(cx, 2);
         assert!(alert(cx).is_none());
+        app.update(cx, |t, _| t.active = true);
 
         click(cx, "clear-history");
         click(cx, "cancel");
