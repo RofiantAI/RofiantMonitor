@@ -1,4 +1,5 @@
 mod apps;
+mod history;
 mod monitor;
 mod optimize;
 mod settings;
@@ -85,6 +86,7 @@ impl AssetSource for Icons {
             "close" => r#"<path d="M18 6 6 18M6 6l12 12"/>"#,
             "overview" => r#"<path d="M3 12h4l3 8 4-16 3 8h4"/>"#,
             "processes" => r#"<path d="M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01"/>"#,
+            "history" => r#"<path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5M12 7v5l4 2"/>"#,
             "optimize" => r#"<path d="M13 2 3 14h9l-1 8 10-12h-9l1-8z"/>"#,
             "settings" => r#"<path d="M21 4h-7M10 4H3M21 12h-9M8 12H3M21 20h-5M12 20H3M14 2v4M8 10v4M16 18v4"/>"#,
             "sidebar" => r#"<rect width="18" height="18" x="3" y="3" rx="2"/><path d="M9 3v18"/>"#,
@@ -112,6 +114,7 @@ fn icon(name: &'static str, side: f32, color: u32) -> gpui::Svg {
 enum Page {
     Overview,
     Processes,
+    History,
     Optimize,
     Settings,
 }
@@ -141,6 +144,7 @@ enum Confirm {
     Trash,
     Thumbnails,
     Reset,
+    History,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -242,6 +246,9 @@ struct Rofiant {
     confirm: Option<Confirm>,
     notice: Option<SharedString>,
     motion: Motion,
+    /// Oldest first.
+    events: Vec<history::Event>,
+    spotter: history::Spotter,
 }
 
 impl Rofiant {
@@ -275,7 +282,7 @@ impl Rofiant {
         .detach();
 
         let settings = settings::load();
-        Self {
+        let mut this = Self {
             focus,
             search_focus: cx.focus_handle().tab_index(0).tab_stop(true),
             process_focus: cx.focus_handle().tab_index(0).tab_stop(true),
@@ -302,6 +309,8 @@ impl Rofiant {
             busy: false,
             confirm: None,
             notice: None,
+            events: history::load(),
+            spotter: history::Spotter::new(),
             motion: Motion {
                 page: (if settings.start_on_processes { Page::Processes } else { Page::Overview }, None),
                 sidebar: (settings.sidebar_open, None),
@@ -311,7 +320,10 @@ impl Rofiant {
                 now: Progress { page: 1., sidebar: 1., dialog: 1., notice: 1., flip: 1. },
             },
             settings,
-        }
+        };
+        // The sidebar shows what the checkup finds.
+        this.work(|| Ok(()), cx);
+        this
     }
 
     fn tick(&mut self, sample: Sample, procs: Vec<Proc>, started: Instant, cx: &mut Context<Self>) {
@@ -320,11 +332,25 @@ impl Rofiant {
             self.history.pop_front();
         }
         self.procs = procs;
+        self.spot();
         if let Some(count) = self.recheck.as_mut().and_then(|check| check.observe(started)) {
             self.recheck = None;
             self.diagnose(count);
         }
         cx.notify();
+    }
+
+    /// Adds a slowdown to the history when one starts.
+    fn spot(&mut self) {
+        let all = self.history.make_contiguous();
+        let Some(recent) = all.len().checked_sub(5).map(|start| &all[start..]) else { return };
+        let found = monitor::diagnose(recent, false);
+        if self.spotter.see(history::title(found.cause).is_some()) {
+            self.events.push(history::Event { time: history::now(), cause: found.cause, app: found.app });
+            if let Err(e) = history::save(&mut self.events) {
+                self.notice = Some(e.into());
+            }
+        }
     }
 
     fn diagnose(&mut self, count: usize) {
@@ -423,6 +449,12 @@ impl Rofiant {
                 Err(e) => self.notice = Some(e.into()),
             },
             Some(Confirm::Trash) => self.work(optimize::empty_trash, cx),
+            Some(Confirm::History) => {
+                self.events.clear();
+                if let Err(e) = history::save(&mut self.events) {
+                    self.notice = Some(e.into());
+                }
+            }
             Some(Confirm::Reset) => self.change(|s| *s = Settings::default(), cx),
             Some(Confirm::Thumbnails) => self.work(optimize::clear_thumbnails, cx),
             None => {}
@@ -530,6 +562,7 @@ impl Rofiant {
 
     fn sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let open = self.settings.sidebar_open;
+        let problems = self.opt.as_ref().map_or(0, |o| o.checks.iter().filter(|c| !c.good).count());
         let item = |page: Page, name: &'static str, label: &'static str| {
             let on = self.page == page;
             div()
@@ -553,7 +586,17 @@ impl Rofiant {
                     d.tab_index(0).focus(|s| s.border_color(rgb(RING)))
                 })
                 .child(icon(name, 16., if on { BRAND } else { MUTED }))
-                .map(|d| if open { d.child(label) } else { d.tooltip(tip(label)) })
+                .map(|d| if open { d.child(div().flex_1().child(label)) } else { d.tooltip(tip(label)) })
+                .when(page == Page::Optimize && problems > 0, |d| {
+                    if open {
+                        d.child(div().text_size(px(12.)).text_color(rgb(HOT)).child(problems.to_string()))
+                    } else {
+                        // No room for a number on the icon strip.
+                        d.relative().child(
+                            div().absolute().top(px(5.)).right(px(5.)).size(px(6.)).rounded_full().bg(rgb(HOT)),
+                        )
+                    }
+                })
                 .on_click(cx.listener(move |t, _, _, cx| t.go(page, cx)))
         };
         div()
@@ -607,9 +650,21 @@ impl Rofiant {
             )
             .child(item(Page::Overview, "overview", "Overview"))
             .child(item(Page::Processes, "processes", "Processes"))
+            .child(item(Page::History, "history", "History"))
             .child(item(Page::Optimize, "optimize", "Optimize"))
             .child(div().flex_1())
             .child(item(Page::Settings, "settings", "Settings").mb(px(8.)))
+    }
+
+    /// An app's friendly name and icon, or its first letter if it has none.
+    fn app_face(&self, program: &str) -> (String, AnyElement) {
+        let known = self.installed.get(&program.to_lowercase());
+        let name = known.map_or(program.to_string(), |k| k.name.clone());
+        let picture = match known.and_then(|k| k.icon.clone()) {
+            Some(path) => img(path).size(px(28.)).flex_none().into_any_element(),
+            None => tile(name.chars().next().unwrap_or('?').to_uppercase().to_string()).into_any_element(),
+        };
+        (name, picture)
     }
 
     fn overview(&mut self, cx: &mut Context<Self>) -> AnyElement {
@@ -695,23 +750,7 @@ impl Rofiant {
             .enumerate()
             .map(|(i, app)| {
                 let program = app.name.clone();
-                let known = self.installed.get(&app.name.to_lowercase());
-                let name = known.map_or(app.name.clone(), |k| k.name.clone());
-                let picture = match known.and_then(|k| k.icon.clone()) {
-                    Some(path) => img(path).size(px(28.)).flex_none().into_any_element(),
-                    None => div()
-                        .size(px(28.))
-                        .flex_none()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .rounded(px(7.))
-                        .bg(rgb(ACCENT))
-                        .text_size(px(13.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(name.chars().next().unwrap_or('?').to_uppercase().to_string())
-                        .into_any_element(),
-                };
+                let (name, picture) = self.app_face(&app.name);
                 div()
                     .id(("app", i))
                     .debug_selector(move || format!("app-{i}"))
@@ -1184,6 +1223,65 @@ impl Rofiant {
             .into_any_element()
     }
 
+    fn history_page(&self, cx: &mut Context<Self>) -> AnyElement {
+        if self.events.is_empty() {
+            return page()
+                .child(section("No slowdowns yet"))
+                .child(
+                    div()
+                        .px(px(4.))
+                        .max_w(px(480.))
+                        .text_size(px(14.))
+                        .text_color(rgb(MUTED))
+                        .child("Leave Rofiant open. If your PC slows down, it'll show up here with the likely cause."),
+                )
+                .into_any_element();
+        }
+        let now = history::now();
+        let count = self.events.len();
+        let heading = if count == 1 { "1 slowdown".to_string() } else { format!("{count} slowdowns") };
+        let suspect = history::usual_suspect(&self.events).map(|(app, times)| {
+            let (name, _) = self.app_face(app);
+            format!("{name} was using the most in {times} of them.")
+        });
+        let rows = self.events.iter().rev().enumerate().map(|(i, e)| {
+            let (app, picture) = match &e.app {
+                Some(app) => self.app_face(app),
+                None => (String::new(), tile(icon("history", 14., MUTED)).into_any_element()),
+            };
+            row(
+                history::title(e.cause).unwrap_or_default(),
+                app,
+                div().flex_none().text_size(px(13.)).text_color(rgb(MUTED)).child(history::when(e.time, now)),
+            )
+            .map(|d| {
+                div()
+                    .flex()
+                    .items_center()
+                    .pl(px(16.))
+                    .when(i > 0, |d| d.border_t_1().border_color(rgb(BORDER)))
+                    .child(picture)
+                    .child(d.flex_1().min_w_0())
+            })
+        });
+        page()
+            .child(
+                div()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(section(heading))
+                    .child(
+                        self.button("clear-history", "Clear", Kind::Outline)
+                            .on_click(cx.listener(|t, _, window, cx| t.ask(Confirm::History, window, cx))),
+                    ),
+            )
+            .when_some(suspect, |d, text| d.child(div().px(px(4.)).text_size(px(14.)).text_color(rgb(MUTED)).child(text)))
+            .child(card().children(rows))
+            .into_any_element()
+    }
+
     fn optimize(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let Some(o) = self.opt.clone() else {
             let group = |rows: usize| {
@@ -1472,6 +1570,11 @@ impl Rofiant {
                 "This permanently deletes everything in it, including trash on connected drives.",
                 "Empty trash",
             ),
+            Confirm::History => (
+                "Clear your history?".into(),
+                "This removes every slowdown on the list. It can't be undone.",
+                "Clear history",
+            ),
             Confirm::Reset => (
                 "Reset all settings?".into(),
                 "Everything on this page goes back to how it started.",
@@ -1592,6 +1695,20 @@ fn skeleton(shapes: Div, animate: bool) -> AnyElement {
             |d, t| d.opacity(t),
         )
         .into_any_element()
+}
+
+fn tile(content: impl IntoElement) -> Div {
+    div()
+        .size(px(28.))
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(7.))
+        .bg(rgb(ACCENT))
+        .text_size(px(13.))
+        .font_weight(FontWeight::SEMIBOLD)
+        .child(content)
 }
 
 fn bone(width: f32, height: f32) -> Div {
@@ -1761,6 +1878,7 @@ impl Render for Rofiant {
         let body = match self.page {
             Page::Overview => self.overview(cx),
             Page::Processes => self.processes(window, cx),
+            Page::History => self.history_page(cx),
             Page::Optimize => self.optimize(cx),
             Page::Settings => self.settings_page(cx),
         };
@@ -2055,6 +2173,30 @@ mod tests {
         click(cx, "app-0");
         assert!(app.read_with(cx, |t, _| t.page == Page::Processes && !t.shown.is_empty()));
         click(cx, "Overview");
+
+        click(cx, "History");
+        app.update(cx, |t, cx| {
+            let lag = Sample {
+                stall: monitor::Stall { mem: Some(50.), ..Default::default() },
+                apps: vec![monitor::AppUse { name: "hog".into(), mem: 9, ..Default::default() }],
+                ..Default::default()
+            };
+            t.events.clear();
+            t.spotter = history::Spotter::new();
+            for _ in 0..8 {
+                t.tick(lag.clone(), t.procs.clone(), Instant::now(), cx);
+            }
+        });
+        cx.run_until_parked();
+        let saved = history::load();
+        assert_eq!(saved.len(), 1);
+        assert_eq!((saved[0].cause, saved[0].app.as_deref()), (monitor::Cause::Memory, Some("hog")));
+        click(cx, "clear-history");
+        click(cx, "cancel");
+        assert_eq!(history::load().len(), 1);
+        click(cx, "clear-history");
+        click(cx, "confirm");
+        assert!(history::load().is_empty());
 
         click(cx, "Settings");
         click(cx, "°F");

@@ -38,6 +38,7 @@ Try the fix, click **I tried that**, and Rofiant checks again.
 |---|---|
 | **Overview** | See how your PC is doing, which apps are using the most, and why it lagged |
 | **Processes** | Search, sort, pause and end what's running |
+| **History** | Look back at slowdowns Rofiant noticed by itself, and which app was using the most |
 | **Optimize** | Check for settings slowing your PC down, change the power mode, see what delays startup, choose which apps open at login, and free up disk space |
 | **Settings** | Pick a light or dark theme, make everything bigger, and choose what each page shows |
 
@@ -108,7 +109,7 @@ Linux keeps track of how long programs are held up, called [pressure stall infor
 
 Everything stays on your PC. Rofiant has no accounts, ads, tracking or AI, and doesn't send your data anywhere.
 
-Activity is kept in memory for one minute and is gone when you close the app. Your settings are saved in `~/.config/rofiant-monitor`.
+Detailed activity is kept in memory for one minute and is gone when you close the app. The last 200 slowdowns are saved in `~/.local/state/rofiant-monitor`: when each happened, the cause, and the app using the most. You can clear them on the History page. Your settings are saved in `~/.config/rofiant-monitor`.
 
 ## Good to know
 
@@ -134,6 +135,7 @@ cargo test
 | `src/monitor.rs` | Reading your PC's activity and working out why it lagged |
 | `src/optimize.rs` | Power mode, login apps and disk space |
 | `src/apps.rs` | App names and icons |
+| `src/history.rs` | Noticing and saving slowdowns |
 | `src/settings.rs` | Saving your settings |
 
 ## License
