@@ -17,3 +17,6 @@ lto = "thin"
 # Remove once GPUI updates it.
 [patch.crates-io]
 xattr = { path = "vendor/xattr" }
+
+[dev-dependencies]
+gpui = { version = "0.2.2", features = ["test-support"] }

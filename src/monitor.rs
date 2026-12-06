@@ -1,4 +1,4 @@
-use std::{collections::HashMap, fs, time::Instant};
+use std::{collections::HashMap, fs, path::Path, time::Instant};
 use sysinfo::{Components, Pid, ProcessRefreshKind, ProcessesToUpdate, Signal, System, UpdateKind};
 
 pub const WINDOW: usize = 60;
@@ -31,6 +31,15 @@ pub struct Stall {
     pub io: Option<f32>,
 }
 
+#[derive(Clone, Copy, Default)]
+pub struct Gpu {
+    /// Percent, 0-100.
+    pub busy: f32,
+    pub mem_used: u64,
+    pub mem_total: u64,
+    pub temp: Option<f32>,
+}
+
 #[derive(Clone, Default)]
 pub struct Sample {
     pub cpu: f32,
@@ -38,6 +47,7 @@ pub struct Sample {
     pub mem_total: u64,
     pub disk: u64,
     pub temp: Option<f32>,
+    pub gpu: Option<Gpu>,
     pub stall: Stall,
     pub apps: Vec<AppUse>,
 }
@@ -129,6 +139,7 @@ impl Monitor {
                 .filter_map(|c| c.temperature())
                 .filter(|t| t.is_finite())
                 .reduce(f32::max),
+            gpu: read_gpu(Path::new("/sys/class/drm")),
             stall: Stall { cpu: stalls[0], mem: stalls[1], io: stalls[2] },
             apps: top_apps(&procs),
         };
@@ -184,6 +195,39 @@ fn disk_bytes() -> Option<u64> {
         }
     }
     Some(sectors * 512)
+}
+
+/// The graphics card with the most memory, which skips the one built into the processor.
+// shortcut: AMD only, the files NVIDIA and Intel drivers offer differ. Add them when asked for.
+fn read_gpu(drm: &Path) -> Option<Gpu> {
+    fs::read_dir(drm)
+        .ok()?
+        .flatten()
+        // Monitors are listed here too, as card1-DP-1. They'd count the card twice.
+        .filter(|e| !e.file_name().to_string_lossy().contains('-'))
+        .filter_map(|e| {
+            let dev = e.path().join("device");
+            // Reading a sleeping laptop card would wake it and drain the battery.
+            if fs::read_to_string(dev.join("power/runtime_status")).is_ok_and(|s| s.trim() == "suspended") {
+                return None;
+            }
+            let temp = fs::read_dir(dev.join("hwmon"))
+                .into_iter()
+                .flatten()
+                .flatten()
+                .find_map(|h| number(&h.path().join("temp1_input")));
+            Some(Gpu {
+                busy: number(&dev.join("gpu_busy_percent"))? as f32,
+                mem_used: number(&dev.join("mem_info_vram_used"))?,
+                mem_total: number(&dev.join("mem_info_vram_total"))?,
+                temp: temp.map(|t| t as f32 / 1000.),
+            })
+        })
+        .max_by_key(|g| g.mem_total)
+}
+
+fn number(path: &Path) -> Option<u64> {
+    fs::read_to_string(path).ok()?.trim().parse().ok()
 }
 
 fn top_apps(procs: &[Proc]) -> Vec<AppUse> {
@@ -242,6 +286,8 @@ pub enum Cause {
     Processor,
     Disk,
     Heat,
+    GpuMemory,
+    Gpu,
     OneApp,
     Unknown,
 }
@@ -328,6 +374,26 @@ pub fn diagnose(samples: &[Sample]) -> Diagnosis {
             app: None,
         };
     }
+    // Graphics comes late: games fill the card on purpose, so a busy one is only a maybe.
+    let filled = |s: &Sample| s.gpu.filter(|g| g.mem_total > 0).map(|g| g.mem_used as f32 / g.mem_total as f32 * 100.);
+    if let Some(g) = peak(samples, filled).filter(|p| p.0 >= 95.).and_then(|p| samples[p.1].gpu) {
+        return Diagnosis {
+            cause: Cause::GpuMemory,
+            title: "Your graphics card may have run out of memory".into(),
+            detail: format!("{} of {} was in use.", bytes(g.mem_used), bytes(g.mem_total)),
+            advice: "In a game, try lowering texture quality. Otherwise, close other games and video apps.".into(),
+            app: None,
+        };
+    }
+    if let Some((v, _)) = is(|s| s.gpu.map(|g| g.busy), 97.) {
+        return Diagnosis {
+            cause: Cause::Gpu,
+            title: "Your graphics card may be the limit".into(),
+            detail: format!("It reached {v:.0}%. That's normal in games, but it can't go any faster."),
+            advice: "If a game lagged, try lowering its resolution or graphics quality.".into(),
+            app: None,
+        };
+    }
     if samples.len() >= 5 {
         let cores = std::thread::available_parallelism().map_or(1, |n| n.get()) as f32;
         let last = &samples[samples.len() - 5..];
@@ -346,14 +412,19 @@ pub fn diagnose(samples: &[Sample]) -> Diagnosis {
             }
         }
     }
+    let has_gpu = samples.iter().any(|s| s.gpu.is_some());
     Diagnosis {
         cause: Cause::Unknown,
         title: "Nothing looked overloaded".into(),
         detail: format!(
-            "Memory, processor, disk and heat looked fine for the last {} seconds.",
+            "Memory, processor, disk{} looked fine for the last {} seconds.",
+            if has_gpu { ", heat and graphics card" } else { " and heat" },
             samples.len()
         ),
-        advice: "The cause could be your internet, graphics card, or the app itself. Check again right after it lags.".into(),
+        advice: format!(
+            "The cause could be {}. Check again right after it lags.",
+            if has_gpu { "your internet or the app itself" } else { "your internet, graphics card, or the app itself" }
+        ),
         app: None,
     }
 }
@@ -400,6 +471,16 @@ mod tests {
         assert_eq!(lag(|s| s.stall.io = Some(60.), 5), Cause::Disk);
         assert_eq!(lag(|s| s.temp = Some(99.), 5), Cause::Heat);
         assert_eq!(lag(|s| (s.cpu, s.stall.cpu) = (99., Some(50.)), 5), Cause::Processor);
+        let gpu = |busy, used| Some(Gpu { busy, mem_used: used, mem_total: 100, temp: None });
+        let with_gpu = |g| {
+            let mut v = vec![calm(); 30];
+            v[10..15].iter_mut().for_each(|s| s.gpu = g);
+            diagnose(&v).cause
+        };
+        assert_eq!(with_gpu(gpu(50., 50)), Cause::Unknown);
+        assert_eq!(with_gpu(gpu(99., 50)), Cause::Gpu);
+        assert_eq!(with_gpu(gpu(99., 98)), Cause::GpuMemory);
+        assert_eq!(lag(|s| (s.stall.mem, s.gpu) = (Some(40.), Some(Gpu { busy: 99., ..Default::default() })), 5), Cause::Memory);
         // Kernels without pressure info still get a processor answer.
         assert_eq!(lag(|s| (s.cpu, s.stall.cpu) = (99., None), 5), Cause::Processor);
         // Short on memory also hammers the disk: memory is the real cause.

@@ -342,6 +342,7 @@ impl Rofiant {
             let on = self.page == page;
             div()
                 .id(label)
+                .debug_selector(move || label.into())
                 .h(px(36.))
                 .px(px(12.))
                 .flex()
@@ -479,6 +480,24 @@ impl Rofiant {
                         },
                     )),
             )
+            .when_some(last.gpu, |d, g| {
+                let heat = g.temp.map_or(String::new(), |t| format!(", {t:.0}°C"));
+                d.child(
+                    div()
+                        .flex()
+                        .gap(px(16.))
+                        .child(stat(
+                            "Graphics card",
+                            format!("{:.0}%{heat}", g.busy),
+                            series(|s| s.gpu.map_or(0., |g| g.busy / 100.)),
+                        ))
+                        .child(stat(
+                            "Graphics memory",
+                            format!("{} of {}", bytes(g.mem_used), bytes(g.mem_total)),
+                            series(|s| s.gpu.map_or(0., |g| g.mem_used as f32 / g.mem_total.max(1) as f32)),
+                        )),
+                )
+            })
             .into_any_element()
     }
 
@@ -808,8 +827,11 @@ fn button(id: impl Into<ElementId>, label: impl Into<SharedString>, kind: Kind, 
         Kind::Destructive => (Some(RED), 0xffffff, 0xc42424),
         Kind::Outline | Kind::Ghost => (None, FG, ACCENT),
     };
+    let id = id.into();
+    let name = id.clone();
     div()
         .id(id)
+        .debug_selector(move || name.to_string())
         .h(px(36.))
         .px(px(14.))
         .flex_none()
@@ -1026,4 +1048,88 @@ fn main() {
         .expect("Rofiant couldn't open a window");
         cx.activate(true);
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::{Modifiers, TestAppContext, VisualTestContext};
+
+    fn click(cx: &mut VisualTestContext, name: &'static str) {
+        cx.run_until_parked();
+        let at = cx.debug_bounds(name).unwrap_or_else(|| panic!("no {name} on screen")).center();
+        cx.simulate_click(at, Modifiers::default());
+        cx.run_until_parked();
+    }
+
+    fn wait(cx: &mut VisualTestContext, secs: usize) {
+        for _ in 0..secs {
+            cx.executor().advance_clock(Duration::from_secs(1));
+            cx.run_until_parked();
+        }
+    }
+
+    // Never confirms the trash or changes settings: this runs on the developer's own PC.
+    #[gpui::test]
+    fn click_through(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            cx.bind_keys([KeyBinding::new("tab", Tab, None), KeyBinding::new("shift-tab", TabPrev, None)])
+        });
+        let (app, cx) = cx.add_window_view(Rofiant::new);
+        wait(cx, 6);
+
+        click(cx, "why");
+        assert!(app.read_with(cx, |t, _| t.diagnosis.is_some()));
+
+        let mut child = std::process::Command::new("sleep").arg("60").spawn().unwrap();
+        wait(cx, 1);
+        click(cx, "Processes");
+        let key = app.read_with(cx, |t, _| {
+            let p = t.procs.iter().find(|p| p.pid.as_u32() == child.id()).expect("listed");
+            (p.pid, p.start)
+        });
+        app.update_in(cx, |t, window, cx| {
+            window.focus(&t.search_focus);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        cx.simulate_input(&key.0.to_string());
+        app.read_with(cx, |t, _| assert_eq!(t.shown.len(), 1, "search {:?}", t.search));
+        // The only row sits under the title bar, search box and column headings.
+        let end = cx.debug_bounds("end").unwrap();
+        cx.simulate_click(point(px(400.), end.bottom() + px(60.)), Modifiers::default());
+        cx.run_until_parked();
+        assert_eq!(app.read_with(cx, |t, _| t.selected), Some(key));
+
+        click(cx, "end");
+        click(cx, "cancel");
+        assert!(child.try_wait().unwrap().is_none(), "cancel must not end it");
+        click(cx, "end");
+        cx.simulate_keystrokes("escape");
+        assert!(app.read_with(cx, |t, _| t.confirm.is_none()));
+        assert!(child.try_wait().unwrap().is_none(), "escape must not end it");
+        click(cx, "end");
+        click(cx, "confirm");
+        child.wait().unwrap();
+        click(cx, "dismiss");
+        click(cx, "clear");
+        assert!(app.read_with(cx, |t, _| t.search.is_empty() && t.notice.is_none()));
+
+        click(cx, "Optimize");
+        assert!(app.read_with(cx, |t, _| t.opt.is_some() && !t.busy));
+        for button in ["trash", "thumbs"] {
+            click(cx, button);
+            assert!(app.read_with(cx, |t, _| t.confirm.is_some()));
+            // Behind the dialog, the sidebar must not respond.
+            click(cx, "Overview");
+            assert!(app.read_with(cx, |t, _| t.page == Page::Optimize));
+            click(cx, "cancel");
+        }
+        click(cx, "Overview");
+
+        cx.simulate_keystrokes("tab");
+        // GPUI clicks when Enter is released.
+        cx.simulate_event(gpui::KeyUpEvent { keystroke: gpui::Keystroke::parse("enter").unwrap() });
+        assert!(app.read_with(cx, |t, _| t.page != Page::Overview), "keyboard can change page");
+    }
 }
