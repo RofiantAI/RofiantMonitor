@@ -18,10 +18,11 @@ pub struct State {
     pub drives: Vec<(&'static str, u64, u64)>,
     /// Biggest first.
     pub games: Vec<(String, u64)>,
-    pub leftovers: Vec<(Leftover, String)>,
+    /// What can be cleared, and its size if that's known.
+    pub leftovers: Vec<(Leftover, Option<u64>)>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Leftover {
     Trash,
     Previews,
@@ -40,30 +41,23 @@ pub struct Item {
 }
 
 pub fn load() -> State {
-    let bytes = crate::monitor::bytes;
     let exists = |p: &str| Path::new(p).exists();
     let mut leftovers = vec![
-        (Leftover::Trash, trash_dir().map_or(0, |p| size(&p))),
-        (Leftover::Previews, previews_dir().map_or(0, |p| size(&p))),
-    ]
-    .into_iter()
-    .map(|(kind, size)| (kind, bytes(size)))
-    .collect::<Vec<_>>();
+        (Leftover::Trash, trash_dir().map(|p| size(&p))),
+        (Leftover::Previews, previews_dir().map(|p| size(&p))),
+        (Leftover::Crashes, Some(size(Path::new(CRASHES)))),
+    ];
     if exists("/usr/bin/paccache") {
-        if let Some(size) = run("paccache", &["-dk1"]).ok().and_then(|t| reclaimable(&t)) {
-            leftovers.push((Leftover::Paccache, size));
-        }
+        leftovers.push((Leftover::Paccache, run("paccache", &["-dk1"]).ok().and_then(|t| reclaimable(&t))));
     } else if exists("/usr/bin/apt-get") {
-        leftovers.push((Leftover::Apt, bytes(size(Path::new("/var/cache/apt/archives")))));
+        leftovers.push((Leftover::Apt, Some(size(Path::new("/var/cache/apt/archives")))));
     }
-    let crashes = size(Path::new(CRASHES));
-    if crashes > 0 {
-        leftovers.push((Leftover::Crashes, bytes(crashes)));
-    }
+    leftovers.retain(|l| l.1.is_some_and(|size| size > 0));
     if exists("/usr/bin/flatpak") {
         // It won't say how big they are.
-        leftovers.push((Leftover::Flatpak, String::new()));
+        leftovers.push((Leftover::Flatpak, None));
     }
+    leftovers.sort_by_key(|l| Reverse(l.1));
     let home = home();
     State {
         drives: drives(&run("df", &["-P", "-k", "/", &home.to_string_lossy()]).unwrap_or_default()),
@@ -85,56 +79,73 @@ impl Leftover {
         }
     }
 
-    /// What to ask before clearing it.
-    pub fn question(self) -> (&'static str, &'static str) {
+    pub fn detail(self) -> &'static str {
         match self {
-            Self::Trash => (
-                "Empty the trash?",
-                "This permanently deletes everything in it, including trash on connected drives.",
-            ),
-            Self::Previews => {
-                ("Clear picture previews?", "Your pictures stay. Previews are made again when you open a folder.")
-            }
-            Self::Paccache => (
-                "Clear old updates?",
-                "Keeps the newest copy of each package. The older ones are only for undoing an update.",
-            ),
-            Self::Apt => ("Clear old updates?", "These are already installed. They download again if they're needed."),
-            Self::Crashes => {
-                ("Clear crash reports?", "They're only useful for working out why an app crashed in the past.")
-            }
-            Self::Flatpak => {
-                ("Remove unused Flatpak parts?", "Apps you still have keep everything they need. Your files stay.")
-            }
+            Self::Trash => "Deletes everything in it for good, including trash on connected drives",
+            Self::Previews => "Your pictures stay, and these are made again when needed",
+            Self::Paccache => "Copies of older versions, only used for undoing an update",
+            Self::Apt => "Already installed, and downloaded again if needed",
+            Self::Crashes => "Only useful for working out why an app crashed",
+            Self::Flatpak => "Left behind by apps you removed or updated",
         }
     }
 
-    pub fn clear(self) -> Result<(), String> {
-        if cfg!(test) {
-            // Tests must not delete the developer's own files.
-            return Err("Not while testing".into());
+    /// The command that clears it, for what belongs to the system.
+    fn admin_command(self) -> Option<&'static str> {
+        match self {
+            Self::Paccache => Some("/usr/bin/paccache -rk1"),
+            Self::Apt => Some("/usr/bin/apt-get clean"),
+            Self::Crashes => Some("/usr/bin/find /var/lib/systemd/coredump -type f -name 'core.*' -delete"),
+            Self::Trash | Self::Previews | Self::Flatpak => None,
         }
+    }
+
+    fn clear(self) -> Result<(), String> {
         match self {
             Self::Trash => run("gio", &["trash", "--empty"]).map(drop),
             Self::Previews => match fs::remove_dir_all(previews_dir().ok_or("Couldn't find your cache folder.")?) {
                 Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e.to_string()),
                 _ => Ok(()),
             },
-            Self::Paccache => as_admin(&["/usr/bin/paccache", "-rk1"]),
-            Self::Apt => as_admin(&["/usr/bin/apt-get", "clean"]),
-            Self::Crashes => as_admin(&["/usr/bin/find", CRASHES, "-type", "f", "-name", "core.*", "-delete"]),
             Self::Flatpak => run("flatpak", &["uninstall", "--unused", "-y", "--noninteractive"]).map(drop),
+            Self::Paccache | Self::Apt | Self::Crashes => Ok(()),
         }
     }
 }
 
-/// Asks for your password first.
-fn as_admin(command: &[&str]) -> Result<(), String> {
-    let done = Command::new("pkexec").args(command).output().map_err(|_| "This needs pkexec. Install polkit.")?;
+/// Clears as much as it can, and says what went wrong with the rest.
+pub fn clean(what: &[Leftover]) -> Result<(), String> {
+    if cfg!(test) {
+        // Tests must not delete the developer's own files.
+        return Err("Not while testing".into());
+    }
+    let mut problems: Vec<String> = what
+        .iter()
+        .filter_map(|l| l.clear().err().map(|e| format!("Couldn't clear {}: {e}", l.title().to_lowercase())))
+        .collect();
+    // All at once, so that the password is only asked for once.
+    let commands: Vec<&str> = what.iter().filter_map(|l| l.admin_command()).collect();
+    if !commands.is_empty() {
+        problems.extend(as_admin(&script(&commands)).err());
+    }
+    if problems.is_empty() { Ok(()) } else { Err(problems.join(" ")) }
+}
+
+/// Runs every command, even after one fails.
+fn script(commands: &[&str]) -> String {
+    let each: String = commands.iter().map(|c| format!("{c} || failed=1\n")).collect();
+    format!("failed=0\n{each}exit $failed\n")
+}
+
+fn as_admin(script: &str) -> Result<(), String> {
+    let done = Command::new("pkexec")
+        .args(["/bin/sh", "-c", script])
+        .output()
+        .map_err(|_| "Clearing system files needs pkexec. Install polkit.")?;
     match done.status.code() {
         Some(0) => Ok(()),
-        Some(126 | 127) => Err("It wasn't allowed, so nothing was cleared.".into()),
-        _ => Err(format!("Couldn't clear it: {}", String::from_utf8_lossy(&done.stderr).trim())),
+        Some(126 | 127) => Err("Without your password, the system files were left alone.".into()),
+        _ => Err(format!("Couldn't clear some system files: {}", String::from_utf8_lossy(&done.stderr).trim())),
     }
 }
 
@@ -155,9 +166,10 @@ fn previews_dir() -> Option<PathBuf> {
 }
 
 /// What paccache says it would free.
-fn reclaimable(text: &str) -> Option<String> {
-    let size = text.split_once("disk space saved: ")?.1.split_once(')')?.0;
-    Some(size.replace("iB", "B"))
+fn reclaimable(text: &str) -> Option<u64> {
+    let (number, unit) = text.split_once("disk space saved: ")?.1.split_once(')')?.0.split_once(' ')?;
+    let scale = ["B", "KiB", "MiB", "GiB", "TiB"].iter().position(|u| *u == unit)?;
+    Some((number.parse::<f64>().ok()? * 1024f64.powi(scale as i32)) as u64)
 }
 
 fn drives(df: &str) -> Vec<(&'static str, u64, u64)> {
@@ -309,12 +321,22 @@ mod tests {
     }
 
     #[test]
+    fn keeps_cleaning_after_a_problem() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("cleaned");
+        let touch = format!("touch '{}'", file.display());
+        let status = Command::new("/bin/sh").args(["-c", &script(&["false", &touch])]).status().unwrap();
+        assert!(!status.success() && file.exists());
+        assert!(Command::new("/bin/sh").args(["-c", &script(&["true"])]).status().unwrap().success());
+    }
+
+    #[test]
     fn reads_space() {
         let df = "Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/a 100 40 50 45% /\n";
         assert_eq!(drives(&format!("{df}/dev/a 100 40 50 45% /\n")), [("Your PC", 40960, 92160)]);
         assert_eq!(drives(&format!("{df}/dev/b 100 10 80 12% /home\n")).len(), 2);
         let text = "==> finished dry run: 56 candidates (disk space saved: 1.07 GiB)\n";
-        assert_eq!(reclaimable(text).as_deref(), Some("1.07 GB"));
+        assert_eq!(reclaimable(text), Some(1148903751));
         assert_eq!(reclaimable("==> no candidate packages found for pruning\n"), None);
     }
 }

@@ -17,6 +17,7 @@ use gpui::{
 };
 use monitor::{Diagnosis, Monitor, Proc, Sample, WINDOW, bytes};
 use settings::Settings;
+use storage::Leftover;
 use update::Update;
 use std::{borrow::Cow, cmp::Reverse, collections::{BTreeMap, HashMap, HashSet, VecDeque}, path::PathBuf, sync::{Arc, atomic::{AtomicBool, AtomicU32, Ordering::Relaxed}}, time::{Duration, Instant}};
 use sysinfo::Pid;
@@ -165,10 +166,21 @@ impl Sort {
 #[derive(Clone)]
 enum Confirm {
     End(Proc, bool),
-    Clear(storage::Leftover),
+    /// Only asked if it includes the trash.
+    Clean,
     Reset,
     History,
     Welcome,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Cleanup {
+    Ready,
+    Scanning,
+    Found,
+    Cleaning,
+    /// Bytes freed.
+    Done(u64),
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -320,6 +332,9 @@ struct Rofiant {
     folder: PathBuf,
     items: Option<Vec<storage::Item>>,
     big_files: Vec<storage::Item>,
+    cleanup: Cleanup,
+    /// What's switched on to be cleaned up.
+    cleaning: Vec<Leftover>,
 }
 
 impl Rofiant {
@@ -398,6 +413,8 @@ impl Rofiant {
             folder: storage::home(),
             items: None,
             big_files: Vec::new(),
+            cleanup: Cleanup::Ready,
+            cleaning: Vec::new(),
             motion: Motion {
                 page: (if settings.start_on_processes { Page::Processes } else { Page::Overview }, None),
                 sidebar: (settings.sidebar_open, None),
@@ -503,7 +520,7 @@ impl Rofiant {
             self.work(|| Ok(()), cx);
         }
         if page == Page::Storage {
-            self.tidy(|| Ok(()), cx);
+            self.tidy(None, cx);
             self.look_in(self.folder.clone(), cx);
         }
         cx.notify();
@@ -571,12 +588,43 @@ impl Rofiant {
     }
 
     /// Like `work`, for the Storage page.
-    fn tidy(&mut self, job: impl FnOnce() -> Result<(), String> + Send + 'static, cx: &mut Context<Self>) {
+    fn tidy(&mut self, clean: Option<Vec<Leftover>>, cx: &mut Context<Self>) {
         self.busy = true;
+        let cleaned = clean.is_some();
         cx.spawn(async move |this, cx| {
-            let (result, state) = cx.background_spawn(async move { (job(), storage::load()) }).await;
+            let (result, state) = cx
+                .background_spawn(async move { (clean.map_or(Ok(()), |what| storage::clean(&what)), storage::load()) })
+                .await;
             let _ = this.update(cx, |t, cx| {
                 t.busy = false;
+                let known = |s: &storage::State| -> HashMap<Leftover, u64> {
+                    s.leftovers.iter().map(|(what, size)| (*what, size.unwrap_or(0))).collect()
+                };
+                match t.cleanup {
+                    Cleanup::Scanning => {
+                        // People sometimes want things back from the trash, so that's up to them.
+                        let found = state.leftovers.iter().map(|l| l.0);
+                        t.cleaning = found.filter(|what| *what != Leftover::Trash).collect();
+                        t.cleanup = Cleanup::Found;
+                    }
+                    // Opening the page reloads it too, which mustn't end a cleanup that's still going.
+                    Cleanup::Cleaning if cleaned => {
+                        let before = t.storage.as_ref().map(known).unwrap_or_default();
+                        let after = known(&state);
+                        let freed = t.cleaning.iter().map(|what| {
+                            let size = |sizes: &HashMap<Leftover, u64>| sizes.get(what).copied().unwrap_or(0);
+                            size(&before).saturating_sub(size(&after))
+                        });
+                        let freed = freed.sum();
+                        t.cleanup = if result.is_err() && freed == 0 { Cleanup::Found } else { Cleanup::Done(freed) };
+                    }
+                    Cleanup::Cleaning => {
+                        // Keeps the sizes from before, to compare with once it's done.
+                        cx.notify();
+                        return;
+                    }
+                    _ => {}
+                }
                 t.storage = Some(state);
                 if let Err(e) = result {
                     t.notice = Some(e.into());
@@ -586,6 +634,13 @@ impl Rofiant {
         })
         .detach();
         cx.notify();
+    }
+
+    fn clean(&mut self, cx: &mut Context<Self>) {
+        if self.cleanup == Cleanup::Found {
+            self.cleanup = Cleanup::Cleaning;
+            self.tidy(Some(self.cleaning.clone()), cx);
+        }
     }
 
     fn look_in(&mut self, folder: PathBuf, cx: &mut Context<Self>) {
@@ -631,7 +686,7 @@ impl Rofiant {
                 }
                 Err(e) => self.notice = Some(e.into()),
             },
-            Some(Confirm::Clear(what)) => self.tidy(move || what.clear(), cx),
+            Some(Confirm::Clean) => self.clean(cx),
             Some(Confirm::History) => {
                 self.events.clear();
                 if let Err(e) = history::save(&mut self.events) {
@@ -1844,6 +1899,67 @@ impl Rofiant {
         out.into_any_element()
     }
 
+    fn cleanup_card(&self, state: &storage::State, cx: &mut Context<Self>) -> Div {
+        let total: u64 =
+            state.leftovers.iter().filter(|l| self.cleaning.contains(&l.0)).filter_map(|l| l.1).sum();
+        let nothing = state.leftovers.is_empty();
+        let (title, detail) = match self.cleanup {
+            Cleanup::Ready => ("Find what's safe to remove".to_string(), "Nothing is removed until you say so"),
+            Cleanup::Scanning => ("Looking for what's safe to remove".into(), ""),
+            Cleanup::Found if nothing => ("Already clean".into(), "There's nothing to remove"),
+            Cleanup::Found if total > 0 => (format!("{} to clean up", bytes(total)), "Switch off anything you want to keep"),
+            Cleanup::Found => ("Choose what to clean up".into(), "Switch on what you want to remove"),
+            Cleanup::Cleaning => ("Cleaning up".into(), "It may ask for your password"),
+            Cleanup::Done(0) => ("All cleaned up".into(), ""),
+            Cleanup::Done(freed) => (
+                format!("Freed {}", bytes(freed)),
+                "This only speeds up your PC if the disk was almost full",
+            ),
+        };
+        let scan = |label: &'static str, kind: Kind| {
+            self.button("scan", label, kind).on_click(cx.listener(|t, _, _, cx| {
+                t.cleanup = Cleanup::Scanning;
+                t.tidy(None, cx);
+            }))
+        };
+        let control = match self.cleanup {
+            Cleanup::Ready => scan("Scan", Kind::Primary).into_any_element(),
+            Cleanup::Done(_) => scan("Scan again", Kind::Outline).into_any_element(),
+            Cleanup::Found if nothing => scan("Scan again", Kind::Outline).into_any_element(),
+            Cleanup::Found => {
+                let on = !self.cleaning.is_empty();
+                self.button("clean", "Clean up", Kind::Primary)
+                    .when(!on, |d| d.opacity(0.5))
+                    .when(on, |d| {
+                        d.on_click(cx.listener(|t, _, window, cx| {
+                            if t.cleaning.contains(&Leftover::Trash) {
+                                t.ask(Confirm::Clean, window, cx)
+                            } else {
+                                t.clean(cx)
+                            }
+                        }))
+                    })
+                    .into_any_element()
+            }
+            Cleanup::Scanning | Cleanup::Cleaning => spinner("cleaning", MUTED, self.settings.animations),
+        };
+        let choices = state.leftovers.iter().filter(|_| self.cleanup == Cleanup::Found).map(|&(what, size)| {
+            let on = self.cleaning.contains(&what);
+            let flip = self.switch(what.title(), on, self.confirm.is_none(), cx, move |t, cx| {
+                if on {
+                    t.cleaning.retain(|w| *w != what);
+                } else {
+                    t.cleaning.push(what);
+                }
+                cx.notify();
+            });
+            let size = div().flex_none().text_size(px(13.)).text_color(rgb(MUTED)).children(size.map(bytes));
+            let control = div().flex().flex_none().items_center().gap(px(16.)).child(size).child(flip);
+            row(what.title(), what.detail(), control).border_t_1().border_color(rgb(BORDER))
+        });
+        card().child(row(title, detail, control)).children(choices)
+    }
+
     fn storage_page(&self, cx: &mut Context<Self>) -> AnyElement {
         let Some(state) = &self.storage else {
             let shapes = div().flex().flex_col().gap(px(24.)).children((0..3).map(|_| bone(320., 20.)));
@@ -1863,24 +1979,7 @@ impl Rofiant {
             })),
         );
 
-        out = out
-            .child(section("Safe to clear"))
-            .child(card().children(state.leftovers.iter().enumerate().map(|(i, (what, size))| {
-                let what = *what;
-                let label = if what == storage::Leftover::Trash { "Empty" } else { "Clear" };
-                let detail = if size.is_empty() { "Left behind by apps you removed or updated".to_string() } else { size.clone() };
-                let clear = self
-                    .button(("clear", i), label, Kind::Outline)
-                    .on_click(cx.listener(move |t, _, window, cx| t.ask(Confirm::Clear(what), window, cx)));
-                line(i, row(what.title(), detail, clear))
-            })))
-            .child(
-                div()
-                    .px(px(4.))
-                    .text_size(px(12.))
-                    .text_color(rgb(MUTED))
-                    .child("Clearing space only speeds up your PC if the disk is almost full."),
-            );
+        out = out.child(section("Clean up")).child(self.cleanup_card(state, cx));
 
         let place = if self.folder == home { "Your home folder".to_string() } else { name(&self.folder) };
         let up = self.folder.parent().filter(|_| self.folder != home).map(|p| p.to_path_buf());
@@ -2426,10 +2525,11 @@ impl Rofiant {
                 "It gets no chance to save. Unsaved work will be lost.",
                 "Force close",
             ),
-            Confirm::Clear(what) => {
-                let (title, detail) = what.question();
-                (title.into(), detail, if *what == storage::Leftover::Trash { "Empty trash" } else { "Clear" })
-            }
+            Confirm::Clean => (
+                "Empty the trash too?".into(),
+                "Everything in it is deleted for good, along with the rest of your cleanup.",
+                "Clean up",
+            ),
             Confirm::History => (
                 "Clear your history?".into(),
                 "This removes every slowdown on the list. It can't be undone.",
@@ -3168,9 +3268,28 @@ mod tests {
         assert!(app.read_with(cx, |t, _| t.folder == stuff && t.items.as_ref().is_some_and(|i| i.len() == 1)));
         click(cx, "folder-up");
         assert!(app.read_with(cx, |t, _| t.folder == storage::home()));
-        for button in ["clear-0", "clear-1"] {
-            click(cx, button);
-            assert!(app.read_with(cx, |t, _| t.confirm.is_some()));
+        click(cx, "scan");
+        assert!(app.read_with(cx, |t, _| t.cleanup == Cleanup::Found && !t.cleaning.contains(&Leftover::Trash)));
+        // What there is to find depends on the PC.
+        app.update(cx, |t, cx| {
+            t.storage.as_mut().unwrap().leftovers = vec![(Leftover::Flatpak, None)];
+            t.cleaning = vec![Leftover::Flatpak];
+            cx.notify();
+        });
+        click(cx, "clean");
+        assert!(app.read_with(cx, |t, _| t.confirm.is_none()));
+        assert_eq!(app.read_with(cx, |t, _| t.cleanup), Cleanup::Found, "nothing is cleaned while testing");
+        // A message that stays up hides the one about updates.
+        assert!(app.update(cx, |t, _| t.notice.take()).is_some());
+        app.update(cx, |t, cx| {
+            t.storage.as_mut().unwrap().leftovers = vec![(Leftover::Trash, Some(5))];
+            t.cleaning.clear();
+            cx.notify();
+        });
+        click(cx, "Trash");
+        {
+            click(cx, "clean");
+            assert!(app.read_with(cx, |t, _| t.confirm.is_some()), "asks before emptying the trash");
             // Behind the dialog, the sidebar must not respond.
             click(cx, "Overview");
             assert!(app.read_with(cx, |t, _| t.page == Page::Storage));
