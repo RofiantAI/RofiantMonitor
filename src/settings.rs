@@ -32,6 +32,7 @@ settings! {
     sidebar_open: bool = true,
     theme: usize = 0,
     size: usize = 1,
+    animations: bool = true,
     start_on_processes: bool = false,
     fahrenheit: bool = false,
     overview_apps: usize = 5,

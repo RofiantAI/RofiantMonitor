@@ -152,6 +152,40 @@ enum Kind {
     Destructive,
 }
 
+/// Spots what changed since the last frame, and how far along each change's animation is.
+struct Motion {
+    page: (Page, Option<Instant>),
+    sidebar: (bool, Option<Instant>),
+    dialog: (bool, Option<Instant>),
+    notice: (Option<SharedString>, Option<Instant>),
+    /// The switch last clicked in Settings.
+    flip: Option<(&'static str, Instant)>,
+    now: Progress,
+}
+
+/// 0 when a change starts, 1 once it's done.
+#[derive(Clone, Copy)]
+struct Progress {
+    page: f32,
+    sidebar: f32,
+    dialog: f32,
+    notice: f32,
+    flip: f32,
+}
+
+fn track<T: PartialEq>(seen: &mut (T, Option<Instant>), value: T) -> Option<Instant> {
+    if seen.0 != value {
+        *seen = (value, Some(Instant::now()));
+    }
+    seen.1
+}
+
+/// Starts fast and settles, so the app never feels like it's waiting on an animation.
+fn ease(elapsed: Duration, ms: f32) -> f32 {
+    let left = 1. - (elapsed.as_secs_f32() * 1000. / ms).min(1.);
+    1. - left.powi(3)
+}
+
 struct Recheck {
     requested: Instant,
     baseline: Option<Instant>,
@@ -206,6 +240,7 @@ struct Rofiant {
     busy: bool,
     confirm: Option<Confirm>,
     notice: Option<SharedString>,
+    motion: Motion,
 }
 
 impl Rofiant {
@@ -265,6 +300,14 @@ impl Rofiant {
             busy: false,
             confirm: None,
             notice: None,
+            motion: Motion {
+                page: (if settings.start_on_processes { Page::Processes } else { Page::Overview }, None),
+                sidebar: (settings.sidebar_open, None),
+                dialog: (false, None),
+                notice: (None, None),
+                flip: None,
+                now: Progress { page: 1., sidebar: 1., dialog: 1., notice: 1., flip: 1. },
+            },
             settings,
         }
     }
@@ -293,6 +336,27 @@ impl Rofiant {
             self.work(|| Ok(()), cx);
         }
         cx.notify();
+    }
+
+    fn animate(&mut self, window: &Window) {
+        let m = &mut self.motion;
+        let starts = [
+            (track(&mut m.page, self.page), 140.),
+            (track(&mut m.sidebar, self.settings.sidebar_open), 200.),
+            (track(&mut m.dialog, self.confirm.is_some()), 160.),
+            (track(&mut m.notice, self.notice.clone()), 180.),
+            (m.flip.map(|f| f.1), 140.),
+        ];
+        let on = self.settings.animations;
+        let [page, sidebar, dialog, notice, flip] = starts.map(|(start, ms)| match start {
+            Some(start) if on => ease(start.elapsed(), ms),
+            _ => 1.,
+        });
+        m.now = Progress { page, sidebar, dialog, notice, flip };
+        // Only redraw while something is moving: this app shouldn't slow the PC down.
+        if [page, sidebar, dialog, notice, flip].iter().any(|p| *p < 1.) {
+            window.request_animation_frame();
+        }
     }
 
     fn change(&mut self, edit: impl FnOnce(&mut Settings), cx: &mut Context<Self>) {
@@ -484,7 +548,12 @@ impl Rofiant {
                 .on_click(cx.listener(move |t, _, _, cx| t.go(page, cx)))
         };
         div()
-            .w(px(if open { SIDEBAR_W } else { RAIL_W }))
+            .w(px({
+                let wide = if open { self.motion.now.sidebar } else { 1. - self.motion.now.sidebar };
+                RAIL_W + (SIDEBAR_W - RAIL_W) * wide
+            }))
+            .overflow_hidden()
+            .whitespace_nowrap()
             .h_full()
             .flex_none()
             .flex()
@@ -1111,7 +1180,7 @@ impl Rofiant {
                 row(
                     app.name.clone(),
                     if app.enabled { "Opens when you log in" } else { "Off" },
-                    switch(("startup", i), app.enabled, self.confirm.is_none()).on_click(cx.listener(
+                    switch(("startup", i), app.enabled, app.enabled as u8 as f32, self.confirm.is_none()).on_click(cx.listener(
                         move |t, _, _, cx| {
                             let app = app.clone();
                             t.work(move || optimize::set_startup(&app, !app.enabled), cx)
@@ -1183,9 +1252,16 @@ impl Rofiant {
             )
         };
         let toggle = |id: &'static str, on: bool, set: fn(&mut Settings, bool)| {
-            switch(id, on, self.confirm.is_none())
+            let moved = match self.motion.flip {
+                Some((last, _)) if last == id => self.motion.now.flip,
+                _ => 1.,
+            };
+            switch(id, on, if on { moved } else { 1. - moved }, self.confirm.is_none())
                 .debug_selector(move || id.into())
-                .on_click(cx.listener(move |t, _, _, cx| t.change(|s| set(s, !on), cx)))
+                .on_click(cx.listener(move |t, _, _, cx| {
+                    t.motion.flip = Some((id, Instant::now()));
+                    t.change(|s| set(s, !on), cx)
+                }))
         };
         let group = |rows: Vec<Div>| {
             card().children(rows.into_iter().enumerate().map(|(i, r)| {
@@ -1205,6 +1281,11 @@ impl Rofiant {
                     "Size",
                     "Makes everything in Rofiant bigger or smaller",
                     choice(&[("Small", 0), ("Normal", 1), ("Large", 2), ("Huge", 3)], s.size, |s, v| s.size = v),
+                ),
+                row(
+                    "Animations",
+                    "Turn off to make everything change instantly",
+                    toggle("animations", s.animations, |s, v| s.animations = v),
                 ),
                 row(
                     "Temperature",
@@ -1326,8 +1407,11 @@ impl Rofiant {
             .items_center()
             .justify_center()
             .bg(rgba(0x00000099))
+            .opacity(self.motion.now.dialog)
             .child(
                 card()
+                    .relative()
+                    .top(px(8. * (1. - self.motion.now.dialog)))
                     .w(px(340.))
                     .p(px(16.))
                     .child(div().text_size(px(14.)).font_weight(FontWeight::MEDIUM).child(title))
@@ -1487,7 +1571,8 @@ fn drag_area(id: &'static str) -> Stateful<Div> {
         })
 }
 
-fn switch(id: impl Into<ElementId>, on: bool, tab: bool) -> Stateful<Div> {
+/// `slide` is where the knob sits: 0 is off, 1 is on.
+fn switch(id: impl Into<ElementId>, on: bool, slide: f32, tab: bool) -> Stateful<Div> {
     div()
         .id(id)
         .w(px(40.))
@@ -1501,9 +1586,8 @@ fn switch(id: impl Into<ElementId>, on: bool, tab: bool) -> Stateful<Div> {
         .border_color(rgba(0))
         .cursor_pointer()
         .bg(rgb(if on { FG } else { 0x4a4a4a }))
-        .when(on, |d| d.justify_end())
         .when(tab, |d| d.tab_index(0).focus(|s| s.border_color(rgb(0x8a8a8a))))
-        .child(div().size(px(18.)).rounded_full().bg(rgb(if on { 0x000000 } else { 0xd6d6d6 })))
+        .child(div().size(px(18.)).ml(px(16. * slide)).rounded_full().bg(rgb(if on { 0x000000 } else { 0xd6d6d6 })))
 }
 
 fn resize_edge(p: Point<Pixels>, s: Size<Pixels>) -> Option<ResizeEdge> {
@@ -1533,6 +1617,8 @@ impl Render for Rofiant {
             Relaxed,
         );
         ZOOM.store([90, 100, 115, 130].get(self.settings.size).copied().unwrap_or(100), Relaxed);
+        self.animate(window);
+        let moving = self.motion.now;
         let body = match self.page {
             Page::Overview => self.overview(cx),
             Page::Processes => self.processes(window, cx),
@@ -1584,14 +1670,22 @@ impl Render for Rofiant {
                             .border_1()
                             .border_color(rgb(LINE))
                             .bg(rgb(BG))
-                            .child(body),
+                            .child(
+                                div()
+                                    .size_full()
+                                    .relative()
+                                    .top(px(6. * (1. - moving.page)))
+                                    .opacity(moving.page)
+                                    .child(body),
+                            ),
                     ),
             )
             .when_some(self.notice.clone(), |d, text| {
                 d.child(
                     card()
                         .absolute()
-                        .bottom(px(16.))
+                        .bottom(px(16. - 8. * (1. - moving.notice)))
+                        .opacity(moving.notice)
                         .right(px(16.))
                         .max_w(px(420.))
                         .occlude()
@@ -1668,6 +1762,13 @@ mod tests {
             cx.executor().advance_clock(Duration::from_secs(1));
             cx.run_until_parked();
         }
+    }
+
+    #[test]
+    fn animations_start_and_finish() {
+        assert_eq!(ease(Duration::ZERO, 140.), 0.);
+        assert!((0.5..1.).contains(&ease(Duration::from_millis(70), 140.)));
+        assert_eq!(ease(Duration::from_secs(9), 140.), 1.);
     }
 
     #[test]
@@ -1810,12 +1911,19 @@ mod tests {
         assert_eq!(ZOOM.load(Relaxed), 130);
         click(cx, "Normal");
         click(cx, "show-graphics");
+        assert!(app.read_with(cx, |t, _| t.motion.now.flip < 1.), "switches slide");
+        click(cx, "animations");
+        click(cx, "Overview");
+        assert!(app.read_with(cx, |t, _| t.motion.now.page == 1. && t.motion.now.flip == 1.), "off means off");
+        click(cx, "Settings");
         click(cx, "sidebar");
         let saved = settings::load();
         assert!(saved.fahrenheit && !saved.sidebar_open && !saved.show_graphics, "settings are saved");
         app.update_in(cx, |t, window, cx| t.ask(Confirm::Reset, window, cx));
         click(cx, "confirm");
         assert_eq!(settings::load(), Settings::default());
+        // Test windows never draw the next frame, so the sidebar would stay half open.
+        app.update(cx, |t, _| t.settings.animations = false);
         click(cx, "sidebar");
         // Pages stay reachable from the closed sidebar.
         click(cx, "Overview");
