@@ -18,7 +18,7 @@ jobs:
           apt-get update
           DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
             binutils build-essential ca-certificates clang cmake curl git libclang-dev libfontconfig-dev \
-            libwayland-dev libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev pkg-config
+            libwayland-dev libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev pkg-config squashfs-tools
           curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
       - uses: actions/checkout@v7
@@ -29,16 +29,36 @@ jobs:
       - name: Check that it runs
         run: |
           target/rofiant-monitor/rofiant-monitor --version
+          APPIMAGE_EXTRACT_AND_RUN=1 target/rofiant-monitor-x86_64-linux.AppImage --version
           objdump -T target/rofiant-monitor/rofiant-monitor | grep -o 'GLIBC_[0-9.]*' | sort -Vu | tail -1
       - uses: actions/upload-artifact@v7
         with:
           name: download
-          path: target/rofiant-monitor-x86_64-linux.tar.gz
+          path: target/rofiant-monitor-x86_64-linux.*
           if-no-files-found: error
+
+  # Installs each package on a fresh system, which catches missing requirements.
+  install:
+    needs: build
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        include:
+          - { system: "ubuntu:22.04", command: "apt-get update && apt-get install -y ./*.deb" }
+          - { system: "debian:stable", command: "apt-get update && apt-get install -y ./*.deb" }
+          - { system: "fedora:latest", command: "dnf install -y ./*.rpm" }
+          - { system: "opensuse/tumbleweed", command: "zypper --non-interactive install --allow-unsigned-rpm ./*.rpm" }
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: download
+      - run: >
+          docker run --rm -v "$PWD:/downloads" -w /downloads ${{ matrix.system }}
+          sh -c '${{ matrix.command }} && rofiant-monitor --version'
 
   release:
     if: github.ref_type == 'tag'
-    needs: build
+    needs: [build, install]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -51,5 +71,5 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: >
-          gh release create "$GITHUB_REF_NAME" rofiant-monitor-x86_64-linux.tar.gz
+          gh release create "$GITHUB_REF_NAME" rofiant-monitor-x86_64-linux.*
           --draft --verify-tag --generate-notes --title "Rofiant ${GITHUB_REF_NAME#v}"

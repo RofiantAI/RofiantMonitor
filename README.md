@@ -48,25 +48,38 @@ There's no "RAM booster" or registry cleaner here. Every button does what it say
 
 You need a 64-bit Intel or AMD PC, a Linux version from 2022 or later, and a graphics driver that supports Vulkan.
 
-1. Download `rofiant-monitor-x86_64-linux.tar.gz` from the [latest release](https://github.com/RofiantAI/RofiantMonitor/releases/latest).
-2. Open a terminal in your downloads folder and run:
+Paste this into a terminal, then open **Rofiant** from your app menu:
 
-   ```bash
-   tar -xzf rofiant-monitor-x86_64-linux.tar.gz
-   ./rofiant-monitor/install.sh
-   ```
-3. Open **Rofiant** from your app menu.
+```bash
+curl -fsSL https://raw.githubusercontent.com/RofiantAI/RofiantMonitor/main/install.sh | sh
+```
 
-It installs for you only, without a password, and tells you when there's an update.
+It installs for you only, without a password.
+
+Or pick a file from the [latest release](https://github.com/RofiantAI/RofiantMonitor/releases/latest):
+
+| File | For | How |
+|---|---|---|
+| `.deb` | Ubuntu, Debian and Mint | Double-click it, or run `sudo apt install ./rofiant-monitor-x86_64-linux.deb` |
+| `.rpm` | Fedora | Double-click it, or run `sudo dnf install ./rofiant-monitor-x86_64-linux.rpm` |
+| `.rpm` | openSUSE | Run `sudo zypper install --allow-unsigned-rpm ./rofiant-monitor-x86_64-linux.rpm` |
+| `.AppImage` | Running it without installing | Allow it to run in its file properties, then double-click it |
+| `.tar.gz` | Any Linux | Unpack it and run `install.sh` |
+
+Rofiant tells you when there's an update and can install it for you.
 
 <details>
 <summary><b>Uninstall</b></summary>
 
 <br>
 
+If you used the command or the `.tar.gz`:
+
 ```bash
 rm ~/.local/bin/rofiant-monitor ~/.local/share/applications/ca.rofiant.performance.desktop ~/.local/share/icons/hicolor/256x256/apps/ca.rofiant.performance.png
 ```
+
+For the `.deb`, run `sudo apt remove rofiant-monitor`. For the `.rpm`, run `sudo dnf remove rofiant-monitor` or `sudo zypper remove rofiant-monitor`. For the AppImage, delete the file.
 
 </details>
 

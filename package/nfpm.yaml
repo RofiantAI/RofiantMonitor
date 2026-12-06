@@ -1,0 +1,35 @@
+# Describes the .deb and .rpm to nfpm, which package/build.sh runs.
+name: rofiant-monitor
+arch: amd64
+version: ${VERSION}
+maintainer: Rofiant <stormz5m@proton.me>
+description: Find out why your PC just lagged
+homepage: https://rofiant.ca
+license: GPL-3.0-only
+section: utils
+overrides:
+  deb:
+    depends: [libc6 (>= 2.35), libgcc-s1, libxcb1, libxkbcommon0, libxkbcommon-x11-0, libwayland-client0, libvulkan1, curl]
+    recommends: [mesa-vulkan-drivers]
+  # Asks for files, since Fedora and openSUSE name their packages differently.
+  rpm:
+    depends:
+      - libc.so.6(GLIBC_2.35)(64bit)
+      - libgcc_s.so.1()(64bit)
+      - libxcb.so.1()(64bit)
+      - libxkbcommon.so.0()(64bit)
+      - libxkbcommon-x11.so.0()(64bit)
+      - libwayland-client.so.0()(64bit)
+      - libvulkan.so.1()(64bit)
+      - /usr/bin/curl
+contents:
+  - src: target/rofiant-monitor/rofiant-monitor
+    dst: /usr/bin/rofiant-monitor
+  - src: package/ca.rofiant.performance.desktop
+    dst: /usr/share/applications/ca.rofiant.performance.desktop
+  - src: assets/logo-large.png
+    dst: /usr/share/icons/hicolor/256x256/apps/ca.rofiant.performance.png
+  - src: LICENSE
+    dst: /usr/share/doc/rofiant-monitor/LICENSE
+  - src: target/rofiant-monitor/licenses/
+    dst: /usr/share/doc/rofiant-monitor/licenses/
