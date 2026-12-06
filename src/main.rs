@@ -16,7 +16,7 @@ use gpui::{
 use monitor::{Diagnosis, Monitor, Proc, Sample, WINDOW, bytes};
 use settings::Settings;
 use update::Update;
-use std::{borrow::Cow, cmp::Reverse, collections::{HashMap, VecDeque}, sync::{Arc, atomic::{AtomicBool, AtomicU32, Ordering::Relaxed}}, time::{Duration, Instant}};
+use std::{borrow::Cow, cmp::Reverse, collections::{BTreeMap, HashMap, HashSet, VecDeque}, sync::{Arc, atomic::{AtomicBool, AtomicU32, Ordering::Relaxed}}, time::{Duration, Instant}};
 use sysinfo::Pid;
 
 actions!(rofiant, [Tab, TabPrev]);
@@ -105,6 +105,8 @@ impl AssetSource for Icons {
             "settings" => r#"<path d="M21 4h-7M10 4H3M21 12h-9M8 12H3M21 20h-5M12 20H3M14 2v4M8 10v4M16 18v4"/>"#,
             "about" => r#"<circle cx="12" cy="12" r="10"/><path d="M12 16v-4M12 8h.01"/>"#,
             "sidebar" => r#"<rect width="18" height="18" x="3" y="3" rx="2"/><path d="M9 3v18"/>"#,
+            "closed" => r#"<path d="m9 18 6-6-6-6"/>"#,
+            "open" => r#"<path d="m6 9 6 6 6-6"/>"#,
             "search" => r#"<circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/>"#,
             _ => return Ok(None),
         };
@@ -235,6 +237,32 @@ impl Recheck {
     }
 }
 
+/// A line on the Processes page.
+#[derive(Clone)]
+struct Line {
+    /// For an app with several processes, their totals.
+    proc: Proc,
+    count: usize,
+    /// Listed under its app.
+    child: bool,
+}
+
+impl Line {
+    fn pick(&self) -> Pick {
+        if self.count > 1 {
+            Pick::App(self.proc.name.clone())
+        } else {
+            Pick::Process((self.proc.pid, self.proc.start))
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Debug)]
+enum Pick {
+    App(String),
+    Process((Pid, u64)),
+}
+
 struct Rofiant {
     focus: FocusHandle,
     search_focus: FocusHandle,
@@ -250,13 +278,15 @@ struct Rofiant {
     settings: Settings,
     history: VecDeque<Sample>,
     procs: Vec<Proc>,
-    shown: Vec<Proc>,
+    shown: Vec<Line>,
+    /// Apps whose processes are listed.
+    opened: HashSet<String>,
     search: String,
     /// The whole search is selected, so the next edit replaces it.
     search_selected: bool,
     sort: Sort,
     descending: bool,
-    selected: Option<(Pid, u64)>,
+    selected: Option<Pick>,
     /// Asked to end politely already, so the next attempt may force it.
     asked: Option<(Pid, u64)>,
     diagnosis: Option<Diagnosis>,
@@ -330,6 +360,7 @@ impl Rofiant {
             history: VecDeque::new(),
             procs: Vec::new(),
             shown: Vec::new(),
+            opened: HashSet::new(),
             search: String::new(),
             search_selected: false,
             sort: Sort::from_setting(settings.sort),
@@ -738,12 +769,12 @@ impl Rofiant {
     }
 
     /// An app's friendly name and icon, or its first letter if it has none.
-    fn app_face(&self, program: &str) -> (String, AnyElement) {
+    fn app_face(&self, program: &str, side: f32) -> (String, AnyElement) {
         let known = self.installed.get(&program.to_lowercase());
         let name = self.app_name(program);
         let picture = match known.and_then(|k| k.icon.clone()) {
-            Some(path) => img(path).size(px(28.)).flex_none().into_any_element(),
-            None => tile(name.chars().next().unwrap_or('?').to_uppercase().to_string()).into_any_element(),
+            Some(path) => img(path).size(px(side)).flex_none().into_any_element(),
+            None => tile(side, name.chars().next().unwrap_or('?').to_uppercase().to_string()).into_any_element(),
         };
         (name, picture)
     }
@@ -831,7 +862,7 @@ impl Rofiant {
             .enumerate()
             .map(|(i, app)| {
                 let program = app.name.clone();
-                let (name, picture) = self.app_face(&app.name);
+                let (name, picture) = self.app_face(&app.name, 28.);
                 div()
                     .id(("app", i))
                     .debug_selector(move || format!("app-{i}"))
@@ -1186,15 +1217,52 @@ impl Rofiant {
 
     fn refresh_shown(&mut self) {
         let q = self.search.to_lowercase();
-        let mut v: Vec<Proc> = self
-            .procs
-            .iter()
-            .filter(|p| p.mine || !self.settings.hide_system)
-            .filter(|p| p.name.to_lowercase().contains(&q) || p.pid.to_string() == q)
-            .cloned()
+        let found = self.procs.iter().filter(|p| p.mine || !self.settings.hide_system).filter(|p| {
+            p.name.to_lowercase().contains(&q)
+                || self.app_name(&p.name).to_lowercase().contains(&q)
+                || p.pid.to_string() == q
+        });
+        let mut apps: BTreeMap<&str, Vec<Proc>> = BTreeMap::new();
+        for p in found {
+            apps.entry(&p.name).or_default().push(p.clone());
+        }
+        let mut totals: Vec<Proc> = apps
+            .values()
+            .map(|all| Proc {
+                cpu: all.iter().map(|p| p.cpu).sum(),
+                mem: all.iter().map(|p| p.mem).sum(),
+                io: all.iter().map(|p| p.io).sum(),
+                paused: all.iter().any(|p| p.paused),
+                ..all[0].clone()
+            })
             .collect();
+        self.arrange(&mut totals);
+        // A chosen process stays in view, even if its app just started a second one.
+        if let Some(Pick::Process(key)) = &self.selected
+            && let Some(p) = self.procs.iter().find(|p| (p.pid, p.start) == *key)
+            && apps.get(p.name.as_str()).is_some_and(|all| all.len() > 1)
+        {
+            self.opened.insert(p.name.clone());
+        }
+        let mut lines = Vec::new();
+        for proc in totals {
+            let mut all = apps.remove(proc.name.as_str()).unwrap_or_default();
+            let (count, open) = (all.len(), self.opened.contains(&proc.name));
+            lines.push(Line { proc, count, child: false });
+            if count > 1 && open {
+                self.arrange(&mut all);
+                lines.extend(all.into_iter().map(|proc| Line { proc, count: 1, child: true }));
+            }
+        }
+        if self.selected.as_ref().is_some_and(|pick| !lines.iter().any(|l| l.pick() == *pick)) {
+            self.selected = None;
+        }
+        self.shown = lines;
+    }
+
+    fn arrange(&self, v: &mut [Proc]) {
         match self.sort {
-            Sort::Name => v.sort_by_cached_key(|p| Reverse(p.name.to_lowercase())),
+            Sort::Name => v.sort_by_cached_key(|p| Reverse(self.app_name(&p.name).to_lowercase())),
             Sort::Cpu => v.sort_by(|a, b| b.cpu.total_cmp(&a.cpu).then(b.mem.cmp(&a.mem))),
             Sort::Memory => v.sort_by_key(|p| Reverse(p.mem)),
             Sort::Disk => v.sort_by_key(|p| (Reverse(p.io), Reverse(p.mem))),
@@ -1202,10 +1270,32 @@ impl Rofiant {
         if !self.descending {
             v.reverse();
         }
-        if self.selected.is_some_and(|key| !v.iter().any(|p| (p.pid, p.start) == key)) {
-            self.selected = None;
+    }
+
+    /// What the End button would end. For an app, that's the process that started its others.
+    fn chosen(&self) -> Option<Proc> {
+        match self.selected.as_ref()? {
+            Pick::Process(key) => self.procs.iter().find(|p| (p.pid, p.start) == *key).cloned(),
+            Pick::App(name) => {
+                let all: Vec<&Proc> = self.procs.iter().filter(|p| p.name == *name).collect();
+                let mut first = all.iter().filter(|p| !all.iter().any(|other| Some(other.pid) == p.parent));
+                // Several mean it was opened more than once, so there's no telling which to end.
+                first.next().filter(|_| first.next().is_none()).map(|p| (*p).clone())
+            }
         }
-        self.shown = v;
+    }
+
+    fn open_app(&mut self, name: &str, open: bool) {
+        if open {
+            self.opened.insert(name.to_string());
+        } else {
+            self.opened.remove(name);
+        }
+        self.selected = Some(Pick::App(name.to_string()));
+    }
+
+    fn line_height(&self) -> f32 {
+        if self.settings.compact { 28. } else { 40. }
     }
 
     fn on_process_key(&mut self, e: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
@@ -1213,9 +1303,21 @@ impl Rofiant {
             return;
         }
         let last = self.shown.len() - 1;
-        let current = self.selected.and_then(|key| {
-            self.shown.iter().position(|p| (p.pid, p.start) == key)
-        });
+        let current =
+            self.selected.as_ref().and_then(|pick| self.shown.iter().position(|l| l.pick() == *pick));
+        if let (Some(Pick::App(name)), "left" | "right" | "enter" | "space") =
+            (self.selected.clone(), e.keystroke.key.as_str())
+        {
+            let open = match e.keystroke.key.as_str() {
+                "left" => false,
+                "right" => true,
+                _ => !self.opened.contains(&name),
+            };
+            self.open_app(&name, open);
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
         let next = match e.keystroke.key.as_str() {
             "up" => current.map_or(last, |i| i.saturating_sub(1)),
             "down" => current.map_or(0, |i| (i + 1).min(last)),
@@ -1223,8 +1325,7 @@ impl Rofiant {
             "end" => last,
             _ => return,
         };
-        let process = &self.shown[next];
-        self.selected = Some((process.pid, process.start));
+        self.selected = Some(self.shown[next].pick());
         self.process_scroll.scroll_to_item(next, ScrollStrategy::Top);
         cx.stop_propagation();
         cx.notify();
@@ -1233,10 +1334,9 @@ impl Rofiant {
     fn processes(&mut self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         self.refresh_shown();
         let typing = self.search_focus.is_focused(window);
-        let chosen = self
-            .selected
-            .and_then(|key| self.shown.iter().find(|p| (p.pid, p.start) == key).cloned());
-        let pause = chosen.clone().map(|p| {
+        let chosen = self.chosen();
+        let whole_app = matches!(self.selected, Some(Pick::App(_)));
+        let pause = chosen.clone().filter(|_| !whole_app).map(|p| {
             let label = if p.paused { "Resume" } else { "Pause" };
             self.button("pause", label, Kind::Outline).on_click(cx.listener(move |t, _, _, cx| {
                 t.notice = Some(match monitor::set_paused(&t.procs, &p, !p.paused) {
@@ -1328,7 +1428,13 @@ impl Rofiant {
                     .child({
                         let b = self.button(
                             "end",
-                            if force { "Force close" } else { "End process" },
+                            if force {
+                                "Force close"
+                            } else if whole_app {
+                                "End app"
+                            } else {
+                                "End process"
+                            },
                             if chosen.is_some() { Kind::Destructive } else { Kind::Outline },
                         );
                         match chosen {
@@ -1362,7 +1468,7 @@ impl Rofiant {
             .child(if self.loading() {
                 let lines = (0..12).map(|i| {
                     div()
-                        .h(px(if self.settings.compact { 26. } else { 34. }))
+                        .h(px(self.line_height()))
                         .pl(px(28.))
                         .pr(px(28.))
                         .flex()
@@ -1380,70 +1486,82 @@ impl Rofiant {
                         let total = t.history.back().map_or(1, |s| s.mem_total.max(1)) as f32;
                         range
                             .filter_map(|i| Some((i, t.shown.get(i)?.clone())))
-                            .map(|(i, p)| {
-                                let key = (p.pid, p.start);
+                            .map(|(i, line)| {
+                                let pick = line.pick();
+                                let Line { proc: p, count, child } = line;
+                                let open = t.opened.contains(&p.name);
                                 // Heavier use gets a lighter cell, so the culprit stands out.
-                                let cell = |share: f32, idle: bool| {
+                                let cell = |share: f32, idle: bool, text: String| {
                                     let shade = (share.clamp(0., 1.).sqrt() * 80.) as u32;
-                                    div()
-                                        .w(px(104.))
-                                        .h_full()
-                                        .px(px(10.))
-                                        .flex_none()
-                                        .flex()
-                                        .items_center()
-                                        .justify_end()
-                                        .when(t.settings.shade, |d| {
-                                            let tint = if LIGHT.load(Relaxed) { 0 } else { 0xffffff00 };
-                                            d.bg(rgba(tint | shade))
-                                        })
-                                        .when(idle, |d| d.text_color(rgb(MUTED)))
+                                    div().w(px(104.)).h_full().p(px(3.)).flex_none().child(
+                                        div()
+                                            .size_full()
+                                            .px(px(7.))
+                                            .flex()
+                                            .items_center()
+                                            .justify_end()
+                                            .rounded(px(6.))
+                                            .when(t.settings.shade && !idle, |d| {
+                                                let tint = if LIGHT.load(Relaxed) { 0 } else { 0xffffff00 };
+                                                d.bg(rgba(tint | shade))
+                                            })
+                                            .when(idle || child, |d| d.text_color(rgb(MUTED)))
+                                            .child(if idle { "–".to_string() } else { text }),
+                                    )
                                 };
-                                div()
-                                    .id(i)
-                                    .w_full()
-                                    .h(px(if t.settings.compact { 26. } else { 34. }))
-                                    .pl(px(28.))
-                                    .pr(px(18.))
+                                let quiet =
+                                    |text: String| div().flex_none().text_size(px(12.)).text_color(rgb(MUTED)).child(text);
+                                let name = if child {
+                                    div().pl(px(52.)).child(div().truncate().text_color(rgb(MUTED)).child(p.name.clone()))
+                                } else {
+                                    let (name, picture) =
+                                        t.app_face(&p.name, if t.settings.compact { 18. } else { 24. });
+                                    div()
+                                        .child(div().w(px(14.)).flex_none().when(count > 1, |d| {
+                                            d.child(icon(if open { "open" } else { "closed" }, 14., MUTED))
+                                        }))
+                                        .child(picture)
+                                        .child(div().truncate().font_weight(FontWeight::MEDIUM).child(name))
+                                };
+                                let name = name
+                                    .flex_1()
+                                    .min_w_0()
                                     .flex()
                                     .items_center()
+                                    .gap(px(10.))
+                                    .when(p.paused, |d| d.child(quiet("Paused".into())))
+                                    .when(count > 1, |d| d.child(quiet(format!("{count} processes"))))
+                                    // Processes under an app have nothing else to tell them apart.
+                                    .when(count == 1 && (child || t.settings.show_pid), |d| d.child(quiet(p.pid.to_string())));
+                                let row = div()
+                                    .id(i)
+                                    .size_full()
+                                    .pl(px(10.))
+                                    .pr(px(2.))
+                                    .flex()
+                                    .items_center()
+                                    .rounded(px(8.))
                                     .text_size(px(13.))
                                     .map(|d| {
-                                        if t.selected == Some(key) {
+                                        if t.selected.as_ref() == Some(&pick) {
                                             d.bg(rgb(ACCENT))
                                         } else {
                                             d.hover(|s| s.bg(rgb(CARD)))
                                         }
                                     })
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .flex()
-                                            .gap(px(8.))
-                                            .child(div().truncate().font_weight(FontWeight::MEDIUM).child(p.name))
-                                            .when(p.paused, |d| d.child(div().flex_none().text_color(rgb(MUTED)).child("Paused")))
-                                            .when(t.settings.show_pid, |d| {
-                                                d.child(
-                                                    div()
-                                                        .flex_none()
-                                                        .text_color(rgb(MUTED))
-                                                        .child(p.pid.to_string()),
-                                                )
-                                            }),
-                                    )
-                                    .child(cell(p.cpu / 100., p.cpu < 0.05).child(format!("{:.1}%", p.cpu)))
-                                    .child(cell(p.mem as f32 / total, false).child(bytes(p.mem)))
-                                    .child(cell(p.io as f32 / 100e6, p.io == 0).child(if p.io == 0 {
-                                        "0".to_string()
-                                    } else {
-                                        format!("{}/s", bytes(p.io))
-                                    }))
+                                    .child(name)
+                                    .child(cell(p.cpu / 100., p.cpu < 0.05, format!("{:.1}%", p.cpu)))
+                                    .child(cell(p.mem as f32 / total, p.mem == 0, bytes(p.mem)))
+                                    .child(cell(p.io as f32 / 100e6, p.io == 0, format!("{}/s", bytes(p.io))))
                                     .on_click(cx.listener(move |t, _, window, cx| {
                                         window.focus(&t.process_focus);
-                                        t.selected = Some(key);
+                                        match &pick {
+                                            Pick::App(name) => t.open_app(name, !open),
+                                            _ => t.selected = Some(pick.clone()),
+                                        }
                                         cx.notify();
-                                    }))
+                                    }));
+                                div().w_full().h(px(t.line_height())).px(px(16.)).child(row)
                             })
                             .collect()
                     }),
@@ -1480,13 +1598,13 @@ impl Rofiant {
         let count = self.events.len();
         let heading = if count == 1 { "1 slowdown".to_string() } else { format!("{count} slowdowns") };
         let suspect = history::usual_suspect(&self.events).map(|(app, times)| {
-            let (name, _) = self.app_face(app);
+            let (name, _) = self.app_face(app, 28.);
             format!("{name} was using the most in {times} of them.")
         });
         let rows = self.events.iter().rev().enumerate().map(|(i, e)| {
             let (app, picture) = match &e.app {
-                Some(app) => self.app_face(app),
-                None => (String::new(), tile(icon("history", 14., MUTED)).into_any_element()),
+                Some(app) => self.app_face(app, 28.),
+                None => (String::new(), tile(28., icon("history", 14., MUTED)).into_any_element()),
             };
             row(
                 history::title(e.cause).unwrap_or_default(),
@@ -2169,16 +2287,16 @@ fn skeleton(shapes: Div, animate: bool) -> AnyElement {
         .into_any_element()
 }
 
-fn tile(content: impl IntoElement) -> Div {
+fn tile(side: f32, content: impl IntoElement) -> Div {
     div()
-        .size(px(28.))
+        .size(px(side))
         .flex_none()
         .flex()
         .items_center()
         .justify_center()
-        .rounded(px(7.))
+        .rounded(px(side / 4.))
         .bg(rgb(ACCENT))
-        .text_size(px(13.))
+        .text_size(px(side * 0.46))
         .font_weight(FontWeight::SEMIBOLD)
         .child(content)
 }
@@ -2645,6 +2763,35 @@ mod tests {
             let p = t.procs.iter().find(|p| p.pid.as_u32() == child.id()).expect("listed");
             (p.pid, p.start)
         });
+        app.update(cx, |t, _| {
+            let real = t.procs.clone();
+            let hog = |pid, parent| Proc {
+                pid: Pid::from_u32(pid),
+                parent: Some(Pid::from_u32(parent)),
+                name: "hog".into(),
+                mem: 5,
+                mine: true,
+                ..real[0].clone()
+            };
+            t.procs = vec![hog(11, 1), hog(12, 11), hog(13, 11)];
+            t.refresh_shown();
+            assert_eq!((t.shown.len(), t.shown[0].count, t.shown[0].proc.mem), (1, 3, 15));
+            t.open_app("hog", true);
+            t.refresh_shown();
+            assert_eq!(t.shown.len(), 4);
+            assert_eq!(t.chosen().unwrap().pid.as_u32(), 11, "ends the one that started the rest");
+            t.procs.push(hog(20, 1));
+            assert!(t.chosen().is_none(), "opened twice");
+            t.open_app("hog", false);
+            t.refresh_shown();
+            assert_eq!(t.shown.len(), 1);
+            t.selected = Some(Pick::Process((Pid::from_u32(12), real[0].start)));
+            t.refresh_shown();
+            assert!(t.selected.is_some() && t.shown.len() == 5, "stays in view");
+            (t.procs, t.selected) = (real, None);
+            t.opened.clear();
+            t.refresh_shown();
+        });
         app.update_in(cx, |t, window, cx| {
             window.focus(&t.search_focus);
             cx.notify();
@@ -2666,7 +2813,7 @@ mod tests {
         let end = cx.debug_bounds("end").unwrap();
         cx.simulate_click(point(px(400.), end.bottom() + px(60.)), Modifiers::default());
         cx.run_until_parked();
-        assert_eq!(app.read_with(cx, |t, _| t.selected), Some(key));
+        assert_eq!(app.read_with(cx, |t, _| t.selected.clone()), Some(Pick::Process(key)));
 
         app.update_in(cx, |t, _, cx| {
             t.search = "no-matching-process-for-this-test".into();
@@ -2684,7 +2831,7 @@ mod tests {
         cx.run_until_parked();
         // From search, Tab passes Clear, End, and the four sort headers.
         cx.simulate_keystrokes("tab tab tab tab tab tab tab down");
-        assert_eq!(app.read_with(cx, |t, _| t.selected), Some(key));
+        assert_eq!(app.read_with(cx, |t, _| t.selected.clone()), Some(Pick::Process(key)));
 
         let state = || {
             let stat = std::fs::read_to_string(format!("/proc/{}/stat", key.0)).unwrap();
