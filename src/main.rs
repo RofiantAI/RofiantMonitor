@@ -4,7 +4,7 @@ mod optimize;
 mod settings;
 
 use gpui::{
-    AnyElement, App, Application, AssetSource, Bounds, Context, Div, ElementId, FocusHandle,
+    Animation, AnimationExt, AnyElement, App, Application, AssetSource, Bounds, Context, Div, ElementId, FocusHandle,
     FontWeight, Image, ImageFormat, KeyBinding, KeyDownEvent, MouseButton, Pixels,
     Point, ResizeEdge, ScrollStrategy, SharedString, Size, Stateful, TitlebarOptions, UniformListScrollHandle, Window, WindowBounds,
     WindowDecorations, WindowOptions, actions, div, img, prelude::*, rgba,
@@ -512,6 +512,11 @@ impl Rofiant {
             .px(px(8.))
             .gap(px(4.))
             .child(div().flex_1())
+            .when(self.busy, |d| {
+                d.child(
+                    div().px(px(12.)).child(spinner("busy", MUTED, self.settings.animations)),
+                )
+            })
             .child(control("minimize", SECONDARY).on_click(|_, w, _| w.minimize_window()))
             .child(control("maximize", SECONDARY).on_click(|_, w, _| w.zoom_window()))
             .child(
@@ -645,7 +650,9 @@ impl Rofiant {
             };
             actions = actions.child(
                 self.button("why", label, Kind::Primary)
-                    .when(!ready, |d| d.opacity(0.5))
+                    .when(!ready, |d| {
+                        d.opacity(0.5).gap(px(10.)).child(spinner("ready", 0x000000, self.settings.animations))
+                    })
                     .when(ready, |d| {
                         d.on_click(cx.listener(|t, _, _, cx| {
                             t.diagnose(WINDOW);
@@ -828,7 +835,30 @@ impl Rofiant {
                             .min_w_0()
                             .p(px(8.))
                             .child(panel_title("Using the most right now"))
-                            .children(rows),
+                            .map(|d| {
+                                if !self.loading() {
+                                    return d.children(rows);
+                                }
+                                let count = self.settings.overview_apps.clamp(1, 10);
+                                let lines = (0..count).map(|i| {
+                                    div()
+                                        .h(px(50.))
+                                        .px(px(12.))
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(12.))
+                                        .child(bone(28., 28.))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_col()
+                                                .gap(px(6.))
+                                                .child(bone([120., 88., 140., 104.][i % 4], 12.))
+                                                .child(bone(72., 10.)),
+                                        )
+                                });
+                                d.child(skeleton(div().children(lines), self.settings.animations))
+                            }),
                     )
                     .child(
                         card()
@@ -844,11 +874,32 @@ impl Rofiant {
                                     .flex_col()
                                     .justify_between()
                                     .gap(px(12.))
-                                    .children(meters),
+                                    .map(|d| {
+                                        if !self.loading() {
+                                            return d.children(meters);
+                                        }
+                                        let lines = (0..5).map(|_| {
+                                            div()
+                                                .flex()
+                                                .flex_col()
+                                                .gap(px(8.))
+                                                .child(div().flex().justify_between().child(bone(84., 12.)).child(bone(56., 12.)))
+                                                .child(bone(0., 8.).w_full())
+                                        });
+                                        d.child(skeleton(
+                                            div().flex().flex_col().gap(px(24.)).children(lines),
+                                            self.settings.animations,
+                                        ))
+                                    }),
                             ),
                     ),
             )
             .into_any_element()
+    }
+
+    /// Processor use is measured between two readings, so the first one means nothing yet.
+    fn loading(&self) -> bool {
+        self.history.len() < 2
     }
 
     fn refresh_shown(&mut self) {
@@ -1026,7 +1077,20 @@ impl Rofiant {
                     .child(head("Memory", Sort::Memory))
                     .child(head("Disk", Sort::Disk)),
             )
-            .child(
+            .child(if self.loading() {
+                let lines = (0..12).map(|i| {
+                    div()
+                        .h(px(if self.settings.compact { 26. } else { 34. }))
+                        .pl(px(28.))
+                        .pr(px(28.))
+                        .flex()
+                        .items_center()
+                        .gap(px(56.))
+                        .child(div().flex_1().child(bone([140., 96., 168., 120.][i % 4], 12.)))
+                        .children((0..3).map(|_| bone(48., 12.)))
+                });
+                skeleton(div().flex_1().min_h_0().overflow_hidden().children(lines), self.settings.animations)
+            } else {
                 uniform_list(
                     "procs",
                     self.shown.len(),
@@ -1110,16 +1174,32 @@ impl Rofiant {
                 .when(self.confirm.is_none(), |list| {
                     list.track_focus(&self.process_focus).focus(|s| s.border_color(rgb(RING)))
                 })
-                .on_key_down(cx.listener(Self::on_process_key)),
-            )
+                .on_key_down(cx.listener(Self::on_process_key))
+                .into_any_element()
+            })
             .into_any_element()
     }
 
     fn optimize(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let Some(o) = self.opt.clone() else {
-            return page().child(div().text_color(rgb(MUTED)).child("Loading")).into_any_element();
+            let group = |rows: usize| {
+                div().flex().flex_col().gap(px(12.)).child(bone(160., 16.)).child(card().children((0..rows).map(|i| {
+                    div()
+                        .p(px(16.))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .when(i > 0, |d| d.border_t_1().border_color(rgb(BORDER)))
+                        .child(
+                            div().flex().flex_col().gap(px(8.)).child(bone(112., 13.)).child(bone(230., 11.)),
+                        )
+                        .child(bone(64., 14.))
+                })))
+            };
+            let shapes = div().flex().flex_col().gap(px(24.)).child(group(6)).child(group(2));
+            return page().child(skeleton(shapes, self.settings.animations)).into_any_element();
         };
-        let mut out = page().when(self.busy, |d| d.opacity(0.7));
+        let mut out = page();
 
         let summary = match o.checks.iter().filter(|c| !c.good).count() {
             0 => "Checkup: all good".to_string(),
@@ -1469,6 +1549,52 @@ fn button(id: impl Into<ElementId>, label: impl Into<SharedString>, kind: Kind, 
         .child(label.into())
 }
 
+/// Rofiant desktop's dot spinner: a lit corner turning around a 3 by 3 grid.
+fn spinner(id: &'static str, color: u32, animate: bool) -> AnyElement {
+    // Which quarter of the turn lights each dot. The middle one stays dim.
+    const TURN: [Option<f32>; 9] =
+        [Some(0.), Some(0.), Some(0.25), Some(0.75), None, Some(0.25), Some(0.75), Some(0.5), Some(0.5)];
+    let dots = move |time: f32| {
+        TURN.chunks(3).map(move |line| {
+            div().flex().gap(px(2.5)).children(line.iter().map(move |turn| {
+                let glow = match turn.map(|turn| (time - turn).rem_euclid(1.)) {
+                    None => 0.,
+                    Some(t) if t < 0.25 => 1.,
+                    Some(t) if t < 0.5 => (0.5 - t) * 4.,
+                    Some(t) if t < 0.75 => 0.,
+                    Some(t) => (t - 0.75) * 4.,
+                };
+                div().size(px(3.)).rounded_full().bg(rgb(color)).opacity(0.15 + 0.75 * glow)
+            }))
+        })
+    };
+    let grid = div().flex_none().flex().flex_col().gap(px(2.5));
+    if !animate {
+        return grid.children(dots(0.)).into_any_element();
+    }
+    grid.with_animation(id, Animation::new(Duration::from_millis(600)).repeat(), move |d, t| d.children(dots(t)))
+        .into_any_element()
+}
+
+/// Gently pulses the grey shapes that stand in for content until it's loaded.
+fn skeleton(shapes: Div, animate: bool) -> AnyElement {
+    let shapes = shapes.debug_selector(|| "loading".into());
+    if !animate {
+        return shapes.into_any_element();
+    }
+    shapes
+        .with_animation(
+            "skeleton",
+            Animation::new(Duration::from_secs(2)).repeat().with_easing(gpui::pulsating_between(0.5, 1.)),
+            |d, t| d.opacity(t),
+        )
+        .into_any_element()
+}
+
+fn bone(width: f32, height: f32) -> Div {
+    div().w(px(width)).h(px(height)).flex_none().rounded(px(6.)).bg(rgb(SECONDARY))
+}
+
 fn page() -> Stateful<Div> {
     div().id("page").size_full().overflow_y_scroll().flex().flex_col().gap(px(12.)).p(px(28.))
 }
@@ -1792,7 +1918,11 @@ mod tests {
             cx.bind_keys([KeyBinding::new("tab", Tab, None), KeyBinding::new("shift-tab", TabPrev, None)])
         });
         let (app, cx) = cx.add_window_view(Rofiant::new);
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("loading").is_some(), "shows a skeleton at first");
         wait(cx, 6);
+        assert!(app.read_with(cx, |t, _| !t.loading()), "then the real thing");
+        assert!(cx.debug_bounds("app-0").is_some());
 
         click(cx, "why");
         assert!(app.read_with(cx, |t, _| t.diagnosis.is_some()));
