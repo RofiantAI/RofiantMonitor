@@ -1,9 +1,14 @@
 //! Checking for a newer version, and switching to it.
-use std::{path::Path, process::Command};
+use std::{env, fs, path::{Path, PathBuf}, process::Command};
 
-// shortcut: only works in the folder Rofiant was built from, compare release versions once
-// there are downloads or packages.
+const REPO: &str = env!("CARGO_PKG_REPOSITORY");
+/// Where this copy was built. It updates from there, unless it's a download.
 const SOURCE: &str = env!("CARGO_MANIFEST_DIR");
+/// Set by package/build.sh.
+const DOWNLOADED: bool = option_env!("ROFIANT_RELEASE").is_some();
+const FILE: &str = "rofiant-monitor-x86_64-linux.tar.gz";
+
+type Version = (u32, u32, u32);
 
 #[derive(Clone, PartialEq)]
 pub enum Update {
@@ -16,20 +21,30 @@ pub enum Update {
 }
 
 pub fn check() -> Update {
-    match is_behind(SOURCE, env!("CARGO_PKG_REPOSITORY")) {
+    let behind = if DOWNLOADED {
+        newest().map(|v| v.is_some() && v > version(env!("CARGO_PKG_VERSION")))
+    } else {
+        is_behind(SOURCE, REPO)
+    };
+    match behind {
         Ok(true) => Update::Available,
         Ok(false) => Update::Latest,
         Err(e) => Update::Failed(e),
     }
 }
 
-/// Downloads and builds the newest version. It's used from the next launch on.
+/// Gets the newest version. It's used from the next launch on.
 pub fn install() -> Result<(), String> {
     if cfg!(test) {
         // Tests must not change the code they're testing.
         return Err("Not while testing".into());
     }
-    download(SOURCE, env!("CARGO_PKG_REPOSITORY"))?;
+    if DOWNLOADED {
+        let (major, minor, patch) = newest()?.ok_or("There's no release to update to.")?;
+        let version = format!("{major}.{minor}.{patch}");
+        return replace(&program()?, &format!("{REPO}/releases/download/v{version}/{FILE}"), &version);
+    }
+    download(SOURCE, REPO)?;
     let built = Command::new("cargo")
         .args(["build", "--release", "--locked", "--target-dir", "target"])
         .current_dir(SOURCE)
@@ -42,12 +57,60 @@ pub fn install() -> Result<(), String> {
     }
 }
 
-/// Opens the version that was just built.
+/// Opens the version that was just installed.
 pub fn launch() -> Result<(), String> {
-    Command::new(Path::new(SOURCE).join("target/release/rofiant"))
-        .spawn()
-        .map(drop)
-        .map_err(|e| format!("Updated, but couldn't reopen Rofiant: {e}"))
+    let program = if DOWNLOADED { program()? } else { Path::new(SOURCE).join("target/release/rofiant") };
+    Command::new(program).spawn().map(drop).map_err(|e| format!("Updated, but couldn't reopen Rofiant: {e}"))
+}
+
+/// Where this copy is installed.
+fn program() -> Result<PathBuf, String> {
+    let path = env::current_exe().map_err(|e| format!("Couldn't find where Rofiant is installed: {e}"))?;
+    // Linux adds this once the file has been replaced, which a second try at updating would see.
+    Ok(path.to_str().and_then(|p| p.strip_suffix(" (deleted)")).map_or(path.clone(), PathBuf::from))
+}
+
+fn version(text: &str) -> Option<Version> {
+    let mut parts = text.split('.').map(|n| n.parse().ok());
+    let found = (parts.next()??, parts.next()??, parts.next()??);
+    parts.next().is_none().then_some(found)
+}
+
+/// The newest published release, if there is one.
+fn newest() -> Result<Option<Version>, String> {
+    // This page forwards to the newest release's own page, which has its version in the address.
+    let out = Command::new("curl")
+        .args(["-fsSIL", "--max-time", "20", "-o", "/dev/null", "-w", "%{url_effective}"])
+        .arg(format!("{REPO}/releases/latest"))
+        .output()
+        .map_err(|_| "Checking for updates needs curl. Install the curl package.")?;
+    if !out.status.success() {
+        return Err("Couldn't reach GitHub. Check your internet and try again.".into());
+    }
+    Ok(version_in(&String::from_utf8_lossy(&out.stdout)))
+}
+
+fn version_in(address: &str) -> Option<Version> {
+    version(address.trim().split_once("/releases/tag/v")?.1)
+}
+
+/// Swaps the program for the one in a download, if the new one runs.
+fn replace(program: &Path, address: &str, version: &str) -> Result<(), String> {
+    let folder = program.parent().ok_or("Couldn't find where Rofiant is installed.")?;
+    // Beside the program, because swapping files only works on the same drive.
+    let temp = tempfile::tempdir_in(folder)
+        .map_err(|_| format!("Rofiant can't change files in {}. Update it from GitHub.", folder.display()))?;
+    let archive = temp.path().join(FILE);
+    let run = |command: &mut Command| command.output().ok().filter(|o| o.status.success());
+    run(Command::new("curl").args(["-fsSL", "--max-time", "600", "-o"]).arg(&archive).arg(address))
+        .ok_or("Couldn't download the update. Check your internet and try again.")?;
+    run(Command::new("tar").arg("-xzf").arg(&archive).arg("-C").arg(temp.path()))
+        .ok_or("The update didn't download properly. Try again.")?;
+    let new = temp.path().join("rofiant-monitor/rofiant-monitor");
+    run(Command::new("timeout").arg("10").arg(&new).arg("--version"))
+        .filter(|o| String::from_utf8_lossy(&o.stdout).trim() == format!("rofiant-monitor {version}"))
+        .ok_or("The new version doesn't run on this PC, so Rofiant kept this one.")?;
+    fs::rename(new, program).map_err(|e| format!("Couldn't replace Rofiant: {e}"))
 }
 
 fn git(source: &str, seconds: &str, args: &[&str]) -> Option<String> {
@@ -86,6 +149,48 @@ fn is_behind(source: &str, remote: &str) -> Result<bool, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_versions() {
+        assert_eq!(version_in("https://github.com/a/b/releases/tag/v1.20.3\n"), Some((1, 20, 3)));
+        assert_eq!(version_in("https://github.com/a/b/releases"), None);
+        assert!(version("1.2").is_none() && version("1.2.3.4").is_none() && version("1.2.x").is_none());
+        assert!(version("0.10.0") > version("0.9.9"));
+        assert!(version(env!("CARGO_PKG_VERSION")).is_some());
+    }
+
+    #[test]
+    fn keeps_the_old_version_if_the_new_one_is_broken() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let installed = dir.path().join("installed");
+        fs::create_dir(&installed).unwrap();
+        let program = installed.join("rofiant-monitor");
+        fs::write(&program, "old").unwrap();
+        let new = dir.path().join("rofiant-monitor/rofiant-monitor");
+        fs::create_dir(new.parent().unwrap()).unwrap();
+        let archive = dir.path().join(FILE);
+        let address = format!("file://{}", archive.display());
+        let release = |script: &str| {
+            fs::write(&new, script).unwrap();
+            fs::set_permissions(&new, fs::Permissions::from_mode(0o755)).unwrap();
+            let mut tar = Command::new("tar");
+            tar.arg("-C").arg(dir.path()).arg("-czf").arg(&archive).arg("rofiant-monitor");
+            assert!(tar.status().unwrap().success());
+        };
+        let current = || fs::read_to_string(&program).unwrap();
+
+        assert!(replace(&program, &address, "2.0.0").is_err(), "nothing to download");
+        fs::write(&archive, "junk").unwrap();
+        assert!(replace(&program, &address, "2.0.0").is_err());
+        release("#!/bin/sh\nexit 1\n");
+        assert!(replace(&program, &address, "2.0.0").is_err());
+        assert_eq!(current(), "old");
+        release("#!/bin/sh\necho rofiant-monitor 2.0.0\n");
+        assert_eq!(replace(&program, &address, "2.0.0"), Ok(()));
+        assert!(current().contains("2.0.0"));
+        assert_eq!(fs::read_dir(&installed).unwrap().count(), 1, "cleans up");
+    }
 
     #[test]
     fn knows_when_it_is_behind() {

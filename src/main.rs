@@ -2655,6 +2655,11 @@ impl Render for Rofiant {
 }
 
 fn main() {
+    // Updates use this to check that a new version runs before switching to it.
+    if std::env::args().nth(1).as_deref() == Some("--version") {
+        println!("rofiant-monitor {}", env!("CARGO_PKG_VERSION"));
+        return;
+    }
     Application::new().with_assets(Icons).run(|cx: &mut App| {
         cx.text_system()
             .add_fonts(vec![

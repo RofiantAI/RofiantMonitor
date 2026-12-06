@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Rofiant Monitor
+Comment=Find out why your PC just lagged
+Exec=rofiant-monitor
+Icon=ca.rofiant.performance
+Categories=System;Monitor;
+Keywords=task manager;performance;lag;slow;
+StartupWMClass=ca.rofiant.performance

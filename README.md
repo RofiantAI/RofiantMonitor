@@ -46,7 +46,36 @@ There's no "RAM booster" or registry cleaner here. Every button does what it say
 
 ## Install
 
-There are no downloads yet, so you build it yourself. You need Git, a recent version of [Rust](https://rustup.rs), and a graphics driver that supports Vulkan.
+You need a 64-bit Intel or AMD PC, a Linux version from 2022 or later, and a graphics driver that supports Vulkan.
+
+1. Download `rofiant-monitor-x86_64-linux.tar.gz` from the [latest release](https://github.com/RofiantAI/RofiantMonitor/releases/latest).
+2. Open a terminal in your downloads folder and run:
+
+   ```bash
+   tar -xzf rofiant-monitor-x86_64-linux.tar.gz
+   ./rofiant-monitor/install.sh
+   ```
+3. Open **Rofiant Monitor** from your app menu.
+
+It installs for you only, without a password, and tells you when there's an update.
+
+<details>
+<summary><b>Uninstall</b></summary>
+
+<br>
+
+```bash
+rm ~/.local/bin/rofiant-monitor ~/.local/share/applications/ca.rofiant.performance.desktop ~/.local/share/icons/hicolor/256x256/apps/ca.rofiant.performance.png
+```
+
+</details>
+
+<details>
+<summary><b>Build it yourself</b></summary>
+
+<br>
+
+You need Git and a recent version of [Rust](https://rustup.rs).
 
 On Arch or CachyOS, if you don't already have Rust through rustup:
 
@@ -64,6 +93,8 @@ cd RofiantMonitor
 
 The first build takes a few minutes. After that, `./run.sh` starts quickly.
 
+</details>
+
 <details>
 <summary><b>Optional extras</b></summary>
 
@@ -72,6 +103,7 @@ The first build takes a few minutes. After that, `./run.sh` starts quickly.
 | To use | You need |
 |---|---|
 | Power mode | `powerprofilesctl`, from power-profiles-daemon |
+| Updates | `curl` if you downloaded Rofiant, or Git and Rust if you built it |
 | Desktop notifications | `notify-send`, from libnotify, and a notification app |
 | Emptying the trash | `gio`, from GLib |
 | Apps that open at login | A desktop that supports XDG autostart. Many tiling window managers don't by default. |
@@ -140,6 +172,7 @@ cargo test
 | `src/notify.rs` | Desktop notifications |
 | `src/settings.rs` | Saving your settings |
 | `src/update.rs` | Checking for and installing updates |
+| `package/` | Making the download for a release |
 
 ## License
 
