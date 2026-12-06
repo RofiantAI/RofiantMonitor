@@ -163,6 +163,8 @@ struct Rofiant {
     procs: Vec<Proc>,
     shown: Vec<Proc>,
     search: String,
+    /// The whole search is selected, so the next edit replaces it.
+    search_selected: bool,
     sort: Sort,
     descending: bool,
     selected: Option<(Pid, u64)>,
@@ -220,6 +222,7 @@ impl Rofiant {
             procs: Vec::new(),
             shown: Vec::new(),
             search: String::new(),
+            search_selected: false,
             sort: Sort::from_setting(settings.sort),
             descending: settings.sort != 3,
             selected: None,
@@ -339,24 +342,58 @@ impl Rofiant {
         }
     }
 
-    // shortcut: types and deletes at the end only, use gpui-component's Input if people
-    // need a cursor, paste or non-Latin input.
+    // shortcut: edits at the end or all at once, use gpui-component's Input if people need a
+    // movable cursor or non-Latin input.
     fn on_search_key(&mut self, e: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
         if self.confirm.is_some() {
             return;
         }
         let k = &e.keystroke;
-        match k.key.as_str() {
+        let command = k.modifiers.control && !k.modifiers.alt && !k.modifiers.shift;
+        let typed = match k.key.as_str() {
+            "a" if command => {
+                self.search_selected = !self.search.is_empty();
+                cx.notify();
+                return;
+            }
+            key @ ("c" | "x") if command => {
+                if !self.search_selected {
+                    return;
+                }
+                cx.write_to_clipboard(gpui::ClipboardItem::new_string(self.search.clone()));
+                if key == "c" {
+                    return;
+                }
+                String::new()
+            }
+            "v" if command => match cx.read_from_clipboard().and_then(|c| c.text()) {
+                Some(text) => text.chars().filter(|c| !c.is_control()).collect(),
+                None => return,
+            },
+            "backspace" | "delete" if self.search_selected => String::new(),
             "backspace" => {
                 self.search.pop();
+                String::new()
             }
-            "escape" => self.search.clear(),
+            "escape" => {
+                self.search.clear();
+                String::new()
+            }
+            "left" | "right" | "home" | "end" => {
+                self.search_selected = false;
+                cx.notify();
+                return;
+            }
             _ if k.modifiers.control || k.modifiers.alt || k.modifiers.platform => return,
             _ => match &k.key_char {
-                Some(c) if !c.chars().any(char::is_control) => self.search.push_str(c),
+                Some(c) if !c.chars().any(char::is_control) => c.clone(),
                 _ => return,
             },
+        };
+        if std::mem::take(&mut self.search_selected) {
+            self.search.clear();
         }
+        self.search.push_str(&typed);
         cx.notify();
     }
 
@@ -506,6 +543,7 @@ impl Rofiant {
                         self.button("show", format!("Show {app}"), Kind::Outline).on_click(
                             cx.listener(move |t, _, _, cx| {
                                 t.search = app.clone();
+                                t.search_selected = false;
                                 t.go(Page::Processes, cx);
                             }),
                         ),
@@ -580,6 +618,7 @@ impl Rofiant {
                     )
                     .on_click(cx.listener(move |t, _, _, cx| {
                         t.search = program.clone();
+                        t.search_selected = false;
                         t.go(Page::Processes, cx);
                     }))
             })
@@ -762,6 +801,13 @@ impl Rofiant {
                             .id("search")
                             .track_focus(&self.search_focus)
                             .on_key_down(cx.listener(Self::on_search_key))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|t, _, _, cx| {
+                                    t.search_selected = false;
+                                    cx.notify();
+                                }),
+                            )
                             .flex_1()
                             .h(px(34.))
                             .px(px(12.))
@@ -778,13 +824,17 @@ impl Rofiant {
                             .child(if self.search.is_empty() && !typing {
                                 div().text_color(rgb(MUTED)).child("Search apps")
                             } else {
-                                div().child(format!("{}{}", self.search, if typing { "|" } else { "" }))
+                                let selected = typing && self.search_selected;
+                                div()
+                                    .when(selected, |d| d.bg(rgb(ACCENT)))
+                                    .child(format!("{}{}", self.search, if typing && !selected { "|" } else { "" }))
                             }),
                     )
                     .when(!self.search.is_empty(), |d| {
                         d.child(self.button("clear", "Clear", Kind::Ghost).on_click(cx.listener(
                             |t, _, _, cx| {
                                 t.search.clear();
+                                t.search_selected = false;
                                 cx.notify();
                             },
                         )))
@@ -1501,6 +1551,16 @@ mod tests {
             cx.notify();
         });
         cx.run_until_parked();
+        let typed = |cx: &mut VisualTestContext| app.read_with(cx, |t, _| t.search.clone());
+        cx.simulate_input("abc");
+        cx.simulate_keystrokes("ctrl-a ctrl-x");
+        assert_eq!(typed(cx), "");
+        cx.simulate_keystrokes("ctrl-v ctrl-v");
+        assert_eq!(typed(cx), "abcabc");
+        cx.simulate_keystrokes("ctrl-a backspace");
+        assert_eq!(typed(cx), "");
+        cx.simulate_input("wrong");
+        cx.simulate_keystrokes("ctrl-a");
         cx.simulate_input(&key.0.to_string());
         app.read_with(cx, |t, _| assert_eq!(t.shown.len(), 1, "search {:?}", t.search));
         // The only row sits under the title bar, search box and column headings.
