@@ -1,15 +1,16 @@
+mod apps;
 mod monitor;
 mod optimize;
 
 use gpui::{
     AnyElement, App, Application, AssetSource, Bounds, Context, Div, ElementId, FocusHandle,
-    FontWeight, Image, ImageFormat, KeyBinding, KeyDownEvent, MouseButton, PathBuilder, Pixels,
+    FontWeight, Image, ImageFormat, KeyBinding, KeyDownEvent, MouseButton, Pixels,
     Point, ResizeEdge, SharedString, Size, Stateful, TitlebarOptions, Window, WindowBounds,
-    WindowDecorations, WindowOptions, actions, canvas, div, img, point, prelude::*, px, rgb, rgba,
+    WindowDecorations, WindowOptions, actions, div, img, prelude::*, px, rgb, rgba,
     size, svg, uniform_list,
 };
 use monitor::{Diagnosis, Monitor, Proc, Sample, WINDOW, bytes};
-use std::{borrow::Cow, cmp::Reverse, collections::VecDeque, sync::Arc, time::Duration};
+use std::{borrow::Cow, cmp::Reverse, collections::{HashMap, VecDeque}, sync::Arc, time::Duration};
 use sysinfo::Pid;
 
 actions!(rofiant, [Tab, TabPrev]);
@@ -20,13 +21,16 @@ const SIDEBAR: u32 = 0x141414;
 const CARD: u32 = 0x303030;
 const SECONDARY: u32 = 0x383838;
 const ACCENT: u32 = 0x424242;
+const LINE: u32 = 0x2f2f2f;
 const BORDER: u32 = 0x3d3d3d;
 const FG: u32 = 0xf7f7f7;
 const MUTED: u32 = 0xa6a6a6;
 const RING: u32 = 0xbfbfbf;
 const RED: u32 = 0xdc2828;
+/// The only color outside buttons. It marks trouble, so nothing calm may use it.
+const HOT: u32 = 0xff6f61;
 
-const SIDEBAR_W: f32 = 224.;
+const SIDEBAR_W: f32 = 208.;
 const RECHECK_SECS: usize = 10;
 
 // Lucide icons, the set Rofiant desktop uses (ISC license).
@@ -95,6 +99,7 @@ struct Rofiant {
     focus: FocusHandle,
     search_focus: FocusHandle,
     logo: Arc<Image>,
+    installed: HashMap<String, apps::App>,
     page: Page,
     history: VecDeque<Sample>,
     procs: Vec<Proc>,
@@ -134,6 +139,14 @@ impl Rofiant {
             }
         })
         .detach();
+        cx.spawn(async move |this, cx| {
+            let installed = cx.background_spawn(async { apps::installed() }).await;
+            let _ = this.update(cx, |t, cx| {
+                t.installed = installed;
+                cx.notify();
+            });
+        })
+        .detach();
 
         Self {
             focus,
@@ -142,6 +155,7 @@ impl Rofiant {
                 ImageFormat::Png,
                 include_bytes!("../assets/logo.png").to_vec(),
             )),
+            installed: HashMap::new(),
             page: Page::Overview,
             history: VecDeque::new(),
             procs: Vec::new(),
@@ -282,58 +296,23 @@ impl Rofiant {
         let control = |name: &'static str, hover: u32| {
             div()
                 .id(name)
-                .w(px(48.))
-                .h(px(44.))
+                .size(px(30.))
                 .flex()
                 .items_center()
                 .justify_center()
+                .rounded(px(8.))
                 .hover(move |s| s.bg(rgb(hover)))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .child(icon(name, if name == "close" { 16. } else { 14. }, color))
+                .child(icon(name, if name == "maximize" { 12. } else { 15. }, color))
         };
-        div()
-            .id("titlebar")
-            .h(px(44.))
-            .w_full()
-            .flex_none()
-            .flex()
-            .on_mouse_down(MouseButton::Left, |e, window, _| {
-                if e.click_count == 2 {
-                    window.zoom_window();
-                } else {
-                    window.start_window_move();
-                }
-            })
+        drag_area("titlebar")
+            .px(px(8.))
+            .gap(px(4.))
+            .justify_end()
+            .child(control("minimize", SECONDARY).on_click(|_, w, _| w.minimize_window()))
+            .child(control("maximize", SECONDARY).on_click(|_, w, _| w.zoom_window()))
             .child(
-                div()
-                    .w(px(SIDEBAR_W))
-                    .h_full()
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .gap(px(10.))
-                    .px(px(16.))
-                    .bg(rgb(SIDEBAR))
-                    .border_r_1()
-                    .border_color(rgb(BORDER))
-                    .child(img(self.logo.clone()).size(px(22.)))
-                    .child(
-                        div().text_size(px(15.)).font_weight(FontWeight::SEMIBOLD).child("Rofiant"),
-                    ),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .flex()
-                    .justify_end()
-                    .border_b_1()
-                    .border_color(rgb(BORDER))
-                    .child(control("minimize", ACCENT).on_click(|_, w, _| w.minimize_window()))
-                    .child(control("maximize", ACCENT).on_click(|_, w, _| w.zoom_window()))
-                    .child(
-                        control("close", RED)
-                            .on_click(cx.listener(|_, _, window, _| window.remove_window())),
-                    ),
+                control("close", RED).on_click(cx.listener(|_, _, window, _| window.remove_window())),
             )
     }
 
@@ -343,19 +322,20 @@ impl Rofiant {
             div()
                 .id(label)
                 .debug_selector(move || label.into())
-                .h(px(36.))
-                .px(px(12.))
+                .h(px(34.))
+                .px(px(10.))
                 .flex()
                 .items_center()
                 .gap(px(10.))
-                .rounded(px(10.))
+                .rounded(px(8.))
                 .border_1()
                 .border_color(gpui::transparent_black())
-                .text_size(px(14.))
+                .text_size(px(13.))
+                .font_weight(FontWeight::MEDIUM)
                 .text_color(rgb(if on { FG } else { MUTED }))
                 .cursor_pointer()
-                .when(on, |d| d.bg(rgb(SECONDARY)))
-                .when(!on, |d| d.hover(|s| s.bg(rgb(BG)).text_color(rgb(FG))))
+                .when(on, |d| d.bg(rgb(0x2a2a2a)))
+                .when(!on, |d| d.hover(|s| s.bg(rgb(0x1e1e1e)).text_color(rgb(FG))))
                 .when(self.confirm.is_none(), |d| {
                     d.tab_index(0).focus(|s| s.border_color(rgb(RING)))
                 })
@@ -369,23 +349,26 @@ impl Rofiant {
             .flex_none()
             .flex()
             .flex_col()
-            .gap(px(4.))
-            .p(px(12.))
-            .bg(rgb(SIDEBAR))
-            .border_r_1()
-            .border_color(rgb(BORDER))
+            .gap(px(2.))
+            .px(px(8.))
+            .child(
+                drag_area("brand")
+                    .px(px(10.))
+                    .mb(px(8.))
+                    .gap(px(10.))
+                    .child(img(self.logo.clone()).size(px(22.)))
+                    .child(
+                        div().text_size(px(14.)).font_weight(FontWeight::SEMIBOLD).child("Rofiant"),
+                    ),
+            )
             .child(item(Page::Overview, "overview", "Overview"))
             .child(item(Page::Processes, "processes", "Processes"))
             .child(item(Page::Optimize, "optimize", "Optimize"))
     }
 
     fn overview(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let last = self.history.back().cloned().unwrap_or_default();
         let ready = self.history.len() >= 5;
-        let series = |f: fn(&Sample) -> f32| self.history.iter().map(f).collect::<Vec<f32>>();
-        let disk_top = self.history.iter().map(|s| s.disk).max().unwrap_or(0).max(10 << 20) as f32;
-        let disk: Vec<f32> = self.history.iter().map(|s| s.disk as f32 / disk_top).collect();
-        let memory = format!("{} of {}", bytes(last.mem_used), bytes(last.mem_total));
+        let now = self.history.back().cloned().unwrap_or_default();
 
         let (title, detail, advice) = match (&self.diagnosis, self.recheck) {
             (_, Some(left)) => (
@@ -394,20 +377,30 @@ impl Rofiant {
                 String::new(),
             ),
             (Some(d), _) => (d.title.clone(), d.detail.clone(), d.advice.clone()),
-            _ => (
-                "Did your PC just lag?".into(),
-                "Rofiant remembers the last minute, so it can look back at what happened.".into(),
-                String::new(),
-            ),
+            _ => {
+                use monitor::Cause::*;
+                let recent: Vec<Sample> = self.history.iter().rev().take(5).rev().cloned().collect();
+                let status = match monitor::diagnose(&recent).cause {
+                    _ if !ready => "Getting to know your PC",
+                    Unknown => "Running smoothly",
+                    OneApp | Gpu => "Working hard",
+                    Memory | Processor | Disk | Heat | GpuMemory => "Under strain",
+                };
+                (
+                    status.into(),
+                    "Felt it lag? Rofiant remembers the last minute and can look back.".into(),
+                    String::new(),
+                )
+            }
         };
-        let mut actions = div().flex().gap(px(8.)).mt(px(16.));
+        let mut actions = div().flex().flex_none().items_center().gap(px(8.));
         if self.recheck.is_none() {
             let label = if !ready {
                 "Getting ready"
             } else if self.diagnosis.is_some() {
                 "Look again"
             } else {
-                "Find out why"
+                "Find out why it lagged"
             };
             actions = actions.child(
                 self.button("why", label, Kind::Primary)
@@ -443,61 +436,168 @@ impl Rofiant {
             }
         }
 
+        let apps = monitor::heaviest(&self.procs, now.mem_total, 5);
+        let rows: Vec<_> = apps
+            .into_iter()
+            .enumerate()
+            .map(|(i, app)| {
+                let program = app.name.clone();
+                let known = self.installed.get(&app.name.to_lowercase());
+                let name = known.map_or(app.name.clone(), |k| k.name.clone());
+                let picture = match known.and_then(|k| k.icon.clone()) {
+                    Some(path) => img(path).size(px(28.)).flex_none().into_any_element(),
+                    None => div()
+                        .size(px(28.))
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(7.))
+                        .bg(rgb(ACCENT))
+                        .text_size(px(13.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(name.chars().next().unwrap_or('?').to_uppercase().to_string())
+                        .into_any_element(),
+                };
+                div()
+                    .id(("app", i))
+                    .debug_selector(move || format!("app-{i}"))
+                    .h(px(50.))
+                    .px(px(11.))
+                    .flex()
+                    .items_center()
+                    .gap(px(12.))
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(rgba(0))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgb(0x363636)))
+                    .when(self.confirm.is_none(), |d| d.tab_index(0).focus(|s| s.border_color(rgb(RING))))
+                    .child(picture)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(div().truncate().text_size(px(14.)).font_weight(FontWeight::MEDIUM).child(name))
+                            .child(
+                                div().text_size(px(12.)).text_color(rgb(MUTED)).child(format!("{} memory", bytes(app.mem))),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_size(px(14.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(format!("{:.0}%", app.cpu)),
+                    )
+                    .on_click(cx.listener(move |t, _, _, cx| {
+                        t.search = program.clone();
+                        t.go(Page::Processes, cx);
+                    }))
+            })
+            .collect();
+
+        let heat = |t: Option<f32>| t.map_or(String::new(), |t| format!(", {t:.0}°C"));
+        // The same limits the diagnosis uses.
+        let mut meters = vec![
+            meter(
+                "Processor",
+                format!("{:.0}%{}", now.cpu, heat(now.temp)),
+                now.cpu / 100.,
+                now.cpu >= 85. && now.stall.cpu.unwrap_or(100.) >= 10.,
+            ),
+            meter(
+                "Memory",
+                format!("{} of {}", bytes(now.mem_used), bytes(now.mem_total)),
+                now.mem_used as f32 / now.mem_total.max(1) as f32,
+                now.stall.mem.is_some_and(|v| v >= 10.),
+            ),
+        ];
+        if let Some(g) = now.gpu {
+            let filled = g.mem_used as f32 / g.mem_total.max(1) as f32;
+            // A fully used card is how games should run, so usage alone is never marked.
+            meters.push(meter("Graphics", format!("{:.0}%{}", g.busy, heat(g.temp)), g.busy / 100., false));
+            meters.push(meter(
+                "Graphics memory",
+                format!("{} of {}", bytes(g.mem_used), bytes(g.mem_total)),
+                filled,
+                filled >= 0.95,
+            ));
+        }
+        // Disks have no fixed top speed, so the bar compares with the busiest second lately.
+        let disk_top = self.history.iter().map(|s| s.disk).max().unwrap_or(0).max(100 << 20) as f32;
+        meters.push(meter(
+            "Disk",
+            if now.disk < 100 << 10 { "Idle".into() } else { format!("{}/s", bytes(now.disk)) },
+            now.disk as f32 / disk_top,
+            now.stall.io.is_some_and(|v| v >= 25.),
+        ));
+
+        // With an answer on show there are more buttons, so they get their own line.
+        let answered = self.diagnosis.is_some() && self.recheck.is_none();
+        let trouble = matches!(title.as_str(), "Under strain")
+            || self.diagnosis.as_ref().is_some_and(|d| answered && d.cause != monitor::Cause::Unknown);
+        let panel_title = |text| {
+            div().px(px(12.)).pt(px(8.)).pb(px(8.)).text_size(px(13.)).text_color(rgb(MUTED)).child(text)
+        };
+
         page()
+            .gap(px(16.))
             .child(
                 card()
                     .p(px(24.))
-                    .child(div().text_size(px(22.)).font_weight(FontWeight::SEMIBOLD).child(title))
-                    .child(div().mt(px(6.)).text_size(px(14.)).text_color(rgb(MUTED)).child(detail))
-                    .when(!advice.is_empty(), |d| {
-                        d.child(div().mt(px(12.)).text_size(px(14.)).child(advice))
-                    })
+                    .gap(px(20.))
+                    .map(|d| if answered { d } else { d.flex_row().items_center() })
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .text_size(px(28.))
+                                    .line_height(px(34.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .when(trouble, |d| d.text_color(rgb(HOT)))
+                                    .child(title),
+                            )
+                            .child(div().mt(px(6.)).max_w(px(560.)).text_size(px(14.)).text_color(rgb(MUTED)).child(detail))
+                            .when(!advice.is_empty(), |d| {
+                                d.child(div().mt(px(4.)).max_w(px(560.)).text_size(px(14.)).child(advice))
+                            }),
+                    )
                     .child(actions),
             )
             .child(
                 div()
+                    .flex_none()
                     .flex()
                     .gap(px(16.))
-                    .child(stat("Processor", format!("{:.0}%", last.cpu), series(|s| s.cpu / 100.)))
-                    .child(stat(
-                        "Memory",
-                        memory,
-                        series(|s| s.mem_used as f32 / s.mem_total.max(1) as f32),
-                    )),
+                    .child(
+                        card()
+                            .flex_1()
+                            .min_w_0()
+                            .p(px(8.))
+                            .child(panel_title("Using the most right now"))
+                            .children(rows),
+                    )
+                    .child(
+                        card()
+                            .w(px(320.))
+                            .p(px(8.))
+                            .pb(px(16.))
+                            .child(panel_title("Your PC"))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .px(px(12.))
+                                    .flex()
+                                    .flex_col()
+                                    .justify_between()
+                                    .gap(px(12.))
+                                    .children(meters),
+                            ),
+                    ),
             )
-            .child(
-                div()
-                    .flex()
-                    .gap(px(16.))
-                    .child(stat("Disk", format!("{}/s", bytes(last.disk)), disk))
-                    .child(stat(
-                        "Processor heat",
-                        last.temp.map_or("Not available".into(), |t| format!("{t:.0}°C")),
-                        if last.temp.is_some() {
-                            series(|s| s.temp.unwrap_or(0.) / 110.)
-                        } else {
-                            Vec::new()
-                        },
-                    )),
-            )
-            .when_some(last.gpu, |d, g| {
-                let heat = g.temp.map_or(String::new(), |t| format!(", {t:.0}°C"));
-                d.child(
-                    div()
-                        .flex()
-                        .gap(px(16.))
-                        .child(stat(
-                            "Graphics card",
-                            format!("{:.0}%{heat}", g.busy),
-                            series(|s| s.gpu.map_or(0., |g| g.busy / 100.)),
-                        ))
-                        .child(stat(
-                            "Graphics memory",
-                            format!("{} of {}", bytes(g.mem_used), bytes(g.mem_total)),
-                            series(|s| s.gpu.map_or(0., |g| g.mem_used as f32 / g.mem_total.max(1) as f32)),
-                        )),
-                )
-            })
             .into_any_element()
     }
 
@@ -536,7 +636,7 @@ impl Rofiant {
                 (_, true) => " ↓",
                 (_, false) => " ↑",
             };
-            let cell = if sort == Sort::Name { div().flex_1() } else { div().w(px(100.)).flex().justify_end() };
+            let cell = if sort == Sort::Name { div().flex_1() } else { div().w(px(104.)).px(px(10.)).flex().justify_end() };
             cell.id(id)
                 .cursor_pointer()
                 .text_color(rgb(if on { FG } else { MUTED }))
@@ -555,28 +655,29 @@ impl Rofiant {
             .size_full()
             .flex()
             .flex_col()
-            .p(px(24.))
-            .gap(px(12.))
             .child(
                 div()
+                    .flex_none()
                     .flex()
-                    .gap(px(12.))
+                    .p(px(16.))
+                    .gap(px(8.))
                     .child(
                         div()
                             .id("search")
                             .track_focus(&self.search_focus)
                             .on_key_down(cx.listener(Self::on_search_key))
                             .flex_1()
-                            .h(px(36.))
+                            .h(px(34.))
                             .px(px(12.))
                             .flex()
                             .items_center()
                             .gap(px(8.))
-                            .rounded(px(10.))
+                            .rounded(px(8.))
+                            .bg(rgb(CARD))
                             .border_1()
-                            .border_color(rgb(if typing { RING } else { BORDER }))
+                            .border_color(rgb(if typing { RING } else { CARD }))
                             .cursor_text()
-                            .text_size(px(14.))
+                            .text_size(px(13.))
                             .child(icon("search", 14., MUTED))
                             .child(if self.search.is_empty() && !typing {
                                 div().text_color(rgb(MUTED)).child("Search apps")
@@ -608,8 +709,14 @@ impl Rofiant {
             )
             .child(
                 div()
+                    .flex_none()
                     .flex()
-                    .px(px(12.))
+                    .items_center()
+                    .h(px(32.))
+                    .pl(px(28.))
+                    .pr(px(18.))
+                    .border_b_1()
+                    .border_color(rgb(LINE))
                     .text_size(px(12.))
                     .child(head("Name", Sort::Name))
                     .child(head("Processor", Sort::Cpu))
@@ -621,19 +728,33 @@ impl Rofiant {
                     "procs",
                     self.shown.len(),
                     cx.processor(|t, range: std::ops::Range<usize>, _, cx| {
+                        let total = t.history.back().map_or(1, |s| s.mem_total.max(1)) as f32;
                         range
                             .filter_map(|i| Some((i, t.shown.get(i)?.clone())))
                             .map(|(i, p)| {
                                 let key = (p.pid, p.start);
-                                let cell = || div().w(px(100.)).flex_none().flex().justify_end();
+                                // Heavier use gets a lighter cell, so the culprit stands out.
+                                let cell = |share: f32, idle: bool| {
+                                    let shade = (share.clamp(0., 1.).sqrt() * 80.) as u32;
+                                    div()
+                                        .w(px(104.))
+                                        .h_full()
+                                        .px(px(10.))
+                                        .flex_none()
+                                        .flex()
+                                        .items_center()
+                                        .justify_end()
+                                        .bg(rgba(0xffffff00 | shade))
+                                        .when(idle, |d| d.text_color(rgb(MUTED)))
+                                };
                                 div()
                                     .id(i)
                                     .w_full()
-                                    .h(px(36.))
-                                    .px(px(12.))
+                                    .h(px(34.))
+                                    .pl(px(28.))
+                                    .pr(px(18.))
                                     .flex()
                                     .items_center()
-                                    .rounded(px(8.))
                                     .text_size(px(13.))
                                     .map(|d| {
                                         if t.selected == Some(key) {
@@ -648,7 +769,7 @@ impl Rofiant {
                                             .min_w_0()
                                             .flex()
                                             .gap(px(8.))
-                                            .child(div().truncate().child(p.name))
+                                            .child(div().truncate().font_weight(FontWeight::MEDIUM).child(p.name))
                                             .child(
                                                 div()
                                                     .flex_none()
@@ -656,9 +777,9 @@ impl Rofiant {
                                                     .child(p.pid.to_string()),
                                             ),
                                     )
-                                    .child(cell().child(format!("{:.1}%", p.cpu)))
-                                    .child(cell().child(bytes(p.mem)))
-                                    .child(cell().child(if p.io == 0 {
+                                    .child(cell(p.cpu / 100., p.cpu < 0.05).child(format!("{:.1}%", p.cpu)))
+                                    .child(cell(p.mem as f32 / total, false).child(bytes(p.mem)))
+                                    .child(cell(p.io as f32 / 100e6, p.io == 0).child(if p.io == 0 {
                                         "0".to_string()
                                     } else {
                                         format!("{}/s", bytes(p.io))
@@ -714,12 +835,11 @@ impl Rofiant {
             );
         }
         for (i, app) in o.startup.into_iter().enumerate() {
-            let label = if app.enabled { "Turn off" } else { "Turn on" };
             list = list.child(
                 row(
                     app.name.clone(),
                     if app.enabled { "Opens when you log in" } else { "Off" },
-                    self.button(("startup", i), label, Kind::Outline).on_click(cx.listener(
+                    switch(("startup", i), app.enabled, self.confirm.is_none()).on_click(cx.listener(
                         move |t, _, _, cx| {
                             let app = app.clone();
                             t.work(move || optimize::set_startup(&app, !app.enabled), cx)
@@ -832,13 +952,13 @@ fn button(id: impl Into<ElementId>, label: impl Into<SharedString>, kind: Kind, 
     div()
         .id(id)
         .debug_selector(move || name.to_string())
-        .h(px(36.))
+        .h(px(34.))
         .px(px(14.))
         .flex_none()
         .flex()
         .items_center()
         .justify_center()
-        .rounded(px(10.))
+        .rounded(px(8.))
         .border_1()
         .border_color(if kind == Kind::Outline { rgb(BORDER) } else { rgba(0) })
         .text_size(px(13.))
@@ -847,13 +967,14 @@ fn button(id: impl Into<ElementId>, label: impl Into<SharedString>, kind: Kind, 
         .cursor_pointer()
         .when_some(bg, |d, c| d.bg(rgb(c)))
         .hover(move |s| s.bg(rgb(hover)))
+        .active(|s| s.opacity(0.8))
         // Blue-free palette: on white and red buttons only a contrasting edge shows focus.
         .when(tab, |d| d.tab_index(0).focus(move |s| s.border_color(rgb(if kind == Kind::Primary { 0x707070 } else { FG }))))
         .child(label.into())
 }
 
 fn page() -> Stateful<Div> {
-    div().id("page").size_full().overflow_y_scroll().flex().flex_col().gap(px(16.)).p(px(24.))
+    div().id("page").size_full().overflow_y_scroll().flex().flex_col().gap(px(12.)).p(px(28.))
 }
 
 fn card() -> Div {
@@ -862,19 +983,15 @@ fn card() -> Div {
         .flex_col()
         .flex_none()
         .rounded(px(12.))
-        .border_1()
-        .border_color(rgb(BORDER))
-        .bg(rgb(CARD))
+        .bg(rgb(0x2b2b2b))
 }
 
 fn section(label: &'static str) -> impl IntoElement {
     div()
         .px(px(4.))
-        .mt(px(4.))
-        .mb(px(-8.))
-        .text_size(px(12.))
-        .font_weight(FontWeight::MEDIUM)
-        .text_color(rgb(MUTED))
+        .mt(px(12.))
+        .text_size(px(15.))
+        .font_weight(FontWeight::SEMIBOLD)
         .child(label)
 }
 
@@ -894,55 +1011,63 @@ fn row(title: impl Into<SharedString>, detail: impl Into<SharedString>, control:
         .child(control)
 }
 
-fn stat(label: &'static str, value: String, points: Vec<f32>) -> impl IntoElement {
-    card()
-        .flex_1()
-        .overflow_hidden()
+fn meter(label: &'static str, value: String, share: f32, hot: bool) -> impl IntoElement {
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(8.))
+        .text_size(px(13.))
         .child(
-            div()
-                .flex()
-                .justify_between()
-                .p(px(16.))
-                .text_size(px(14.))
-                .child(div().text_color(rgb(MUTED)).child(label))
-                .child(div().font_weight(FontWeight::MEDIUM).child(value)),
+            div().flex().justify_between().child(label).child(
+                div().text_color(rgb(if hot { HOT } else { MUTED })).child(value),
+            ),
         )
         .child(
-            canvas(
-                |_, _, _| {},
-                move |b: Bounds<Pixels>, _, window, _| {
-                    if points.len() < 2 {
-                        return;
-                    }
-                    let step = b.size.width / (WINDOW - 1) as f32;
-                    let at = |i: usize| {
-                        point(
-                            b.right() - step * (points.len() - 1 - i) as f32,
-                            b.bottom() - px(2.) - (b.size.height - px(4.)) * points[i].clamp(0., 1.),
-                        )
-                    };
-                    let mut line = PathBuilder::stroke(px(1.5));
-                    let mut area = PathBuilder::fill();
-                    line.move_to(at(0));
-                    area.move_to(point(at(0).x, b.bottom()));
-                    area.line_to(at(0));
-                    for i in 1..points.len() {
-                        line.line_to(at(i));
-                        area.line_to(at(i));
-                    }
-                    area.line_to(point(b.right(), b.bottom()));
-                    area.close();
-                    if let Ok(p) = area.build() {
-                        window.paint_path(p, rgba(0xf7f7f714));
-                    }
-                    if let Ok(p) = line.build() {
-                        window.paint_path(p, rgb(FG));
-                    }
-                },
-            )
-            .w_full()
-            .h(px(88.)),
+            div().w_full().h(px(8.)).rounded_full().bg(rgb(ACCENT)).child(
+                div()
+                    .h_full()
+                    // Never thinner than it is tall, or the round ends break.
+                    .min_w(px(8.))
+                    .w(gpui::relative(share.clamp(0., 1.)))
+                    .rounded_full()
+                    .bg(rgb(if hot { HOT } else { FG })),
+            ),
         )
+}
+
+fn drag_area(id: &'static str) -> Stateful<Div> {
+    div()
+        .id(id)
+        .h(px(46.))
+        .flex_none()
+        .flex()
+        .items_center()
+        .on_mouse_down(MouseButton::Left, |e, window, _| {
+            if e.click_count == 2 {
+                window.zoom_window();
+            } else {
+                window.start_window_move();
+            }
+        })
+}
+
+fn switch(id: impl Into<ElementId>, on: bool, tab: bool) -> Stateful<Div> {
+    div()
+        .id(id)
+        .w(px(40.))
+        .h(px(24.))
+        .p(px(2.))
+        .flex_none()
+        .flex()
+        .items_center()
+        .rounded_full()
+        .border_1()
+        .border_color(rgba(0))
+        .cursor_pointer()
+        .bg(rgb(if on { FG } else { 0x4a4a4a }))
+        .when(on, |d| d.justify_end())
+        .when(tab, |d| d.tab_index(0).focus(|s| s.border_color(rgb(0x8a8a8a))))
+        .child(div().size(px(18.)).rounded_full().bg(rgb(if on { 0x000000 } else { 0xd6d6d6 })))
 }
 
 fn resize_edge(p: Point<Pixels>, s: Size<Pixels>) -> Option<ResizeEdge> {
@@ -985,18 +1110,36 @@ impl Render for Rofiant {
             .relative()
             .size_full()
             .flex()
-            .flex_col()
-            .bg(rgb(BG))
+            .bg(rgb(SIDEBAR))
             .text_color(rgb(FG))
             .font_family("Inter")
-            .child(self.title_bar(window, cx))
+            .map(|mut d| {
+                let equal_digits = gpui::FontFeatures(Arc::new(vec![("tnum".into(), 1)]));
+                d.text_style().get_or_insert_default().font_features = Some(equal_digits);
+                d
+            })
+            .child(self.sidebar(cx))
             .child(
                 div()
                     .flex_1()
-                    .min_h_0()
+                    .min_w_0()
+                    .h_full()
                     .flex()
-                    .child(self.sidebar(cx))
-                    .child(div().flex_1().min_w_0().h_full().child(body)),
+                    .flex_col()
+                    .child(self.title_bar(window, cx))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .mr(px(8.))
+                            .mb(px(8.))
+                            .rounded(px(12.))
+                            .overflow_hidden()
+                            .border_1()
+                            .border_color(rgb(LINE))
+                            .bg(rgb(BG))
+                            .child(body),
+                    ),
             )
             .when_some(self.notice.clone(), |d, text| {
                 d.child(
@@ -1028,6 +1171,13 @@ impl Render for Rofiant {
 
 fn main() {
     Application::new().with_assets(Icons).run(|cx: &mut App| {
+        cx.text_system()
+            .add_fonts(vec![
+                Cow::Borrowed(include_bytes!("../assets/fonts/Inter-Regular.ttf").as_slice()),
+                Cow::Borrowed(include_bytes!("../assets/fonts/Inter-Medium.ttf").as_slice()),
+                Cow::Borrowed(include_bytes!("../assets/fonts/Inter-SemiBold.ttf").as_slice()),
+            ])
+            .expect("the bundled Inter font is valid");
         cx.bind_keys([
             KeyBinding::new("tab", Tab, None),
             KeyBinding::new("shift-tab", TabPrev, None),
@@ -1037,7 +1187,7 @@ fn main() {
         cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
-                window_min_size: Some(size(px(820.), px(560.))),
+                window_min_size: Some(size(px(900.), px(600.))),
                 window_decorations: Some(WindowDecorations::Client),
                 app_id: Some("ca.rofiant.performance".into()),
                 titlebar: Some(TitlebarOptions { title: Some("Rofiant".into()), ..Default::default() }),
@@ -1053,7 +1203,7 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui::{Modifiers, TestAppContext, VisualTestContext};
+    use gpui::{Modifiers, TestAppContext, VisualTestContext, point};
 
     fn click(cx: &mut VisualTestContext, name: &'static str) {
         cx.run_until_parked();
@@ -1125,6 +1275,9 @@ mod tests {
             assert!(app.read_with(cx, |t, _| t.page == Page::Optimize));
             click(cx, "cancel");
         }
+        click(cx, "Overview");
+        click(cx, "app-0");
+        assert!(app.read_with(cx, |t, _| t.page == Page::Processes && !t.shown.is_empty()));
         click(cx, "Overview");
 
         cx.simulate_keystrokes("tab");

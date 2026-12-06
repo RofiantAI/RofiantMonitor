@@ -60,7 +60,7 @@ pub fn set_mode(mode: &str) -> Result<(), String> {
     run("powerprofilesctl", &["set", mode]).map(drop)
 }
 
-fn xdg(var: &str, fallback: &str) -> Option<PathBuf> {
+pub fn xdg(var: &str, fallback: &str) -> Option<PathBuf> {
     env::var_os(var)
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
@@ -113,7 +113,7 @@ fn startup_apps() -> Vec<Startup> {
     found.into_values().filter_map(|p| parse_startup(&fs::read_to_string(&p).ok()?, p)).collect()
 }
 
-fn main_group(text: &str) -> impl Iterator<Item = (&str, &str)> {
+pub fn main_group(text: &str) -> impl Iterator<Item = (&str, &str)> {
     text.lines()
         .skip_while(|l| l.trim() != "[Desktop Entry]")
         .skip(1)

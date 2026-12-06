@@ -230,7 +230,8 @@ fn number(path: &Path) -> Option<u64> {
     fs::read_to_string(path).ok()?.trim().parse().ok()
 }
 
-fn top_apps(procs: &[Proc]) -> Vec<AppUse> {
+/// Adds up each app's processes.
+fn by_app(procs: &[Proc]) -> Vec<AppUse> {
     let mut map: HashMap<&str, AppUse> = HashMap::new();
     for p in procs {
         let a = map.entry(&p.name).or_default();
@@ -238,8 +239,20 @@ fn top_apps(procs: &[Proc]) -> Vec<AppUse> {
         a.mem += p.mem;
         a.io += p.io;
     }
-    let mut all: Vec<AppUse> =
-        map.into_iter().map(|(n, a)| AppUse { name: n.to_string(), ..a }).collect();
+    map.into_iter().map(|(n, a)| AppUse { name: n.to_string(), ..a }).collect()
+}
+
+/// The apps taking the biggest share of processor and memory together.
+pub fn heaviest(procs: &[Proc], mem_total: u64, count: usize) -> Vec<AppUse> {
+    let share = |a: &AppUse| a.cpu as f64 / 100. + a.mem as f64 / mem_total.max(1) as f64;
+    let mut all = by_app(procs);
+    all.sort_by(|a, b| share(b).total_cmp(&share(a)));
+    all.truncate(count);
+    all
+}
+
+fn top_apps(procs: &[Proc]) -> Vec<AppUse> {
+    let mut all = by_app(procs);
     // History only needs the leader of each kind.
     let mut keep: Vec<AppUse> = Vec::new();
     for key in [|a: &AppUse| a.cpu as f64, |a: &AppUse| a.mem as f64, |a: &AppUse| a.io as f64] {
@@ -490,6 +503,13 @@ mod tests {
         // One-second spike.
         assert_eq!(lag(|s| s.stall.io = Some(60.), 1), Cause::Unknown);
         assert_eq!(diagnose(&[]).cause, Cause::Unknown);
+    }
+
+    #[test]
+    fn heaviest_adds_up_an_apps_processes() {
+        let p = |name: &str, mem| Proc { pid: Pid::from_u32(1), start: 0, name: name.into(), cpu: 0., mem, io: 0 };
+        let top = heaviest(&[p("one", 50), p("tabs", 30), p("tabs", 30), p("tiny", 1)], 100, 2);
+        assert_eq!(top.iter().map(|a| (a.name.as_str(), a.mem)).collect::<Vec<_>>(), [("tabs", 60), ("one", 50)]);
     }
 
     #[test]
