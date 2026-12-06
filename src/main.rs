@@ -447,17 +447,6 @@ impl Rofiant {
         drag_area("titlebar")
             .px(px(8.))
             .gap(px(4.))
-            .child(
-                control("sidebar", SECONDARY)
-                    .debug_selector(|| "sidebar".into())
-                    .border_1()
-                    .border_color(rgba(0))
-                    .when(self.confirm.is_none(), |d| d.tab_index(0).focus(|s| s.border_color(rgb(RING))))
-                    .tooltip(tip(if self.settings.sidebar_open { "Close sidebar" } else { "Open sidebar" }))
-                    .on_click(cx.listener(|t, _, _, cx| {
-                        t.change(|s| s.sidebar_open = !s.sidebar_open, cx)
-                    })),
-            )
             .child(div().flex_1())
             .child(control("minimize", SECONDARY).on_click(|_, w, _| w.minimize_window()))
             .child(control("maximize", SECONDARY).on_click(|_, w, _| w.zoom_window()))
@@ -504,13 +493,39 @@ impl Rofiant {
             .px(px(8.))
             .child(
                 drag_area("brand")
-                    .px(px(8.))
                     .mb(px(8.))
-                    .gap(px(10.))
-                    .child(img(self.logo.clone()).size(px(22.)))
-                    .when(open, |d| {
-                        d.child(div().text_size(px(14.)).font_weight(FontWeight::SEMIBOLD).child("Rofiant"))
-                    }),
+                    .map(|d| if open {
+                        d.pl(px(8.))
+                            .gap(px(10.))
+                            .child(img(self.logo.clone()).size(px(22.)))
+                            .child(
+                                div().flex_1().text_size(px(14.)).font_weight(FontWeight::SEMIBOLD).child("Rofiant"),
+                            )
+                    } else {
+                        d.justify_center()
+                    })
+                    .child(
+                        div()
+                            .id("sidebar")
+                            .debug_selector(|| "sidebar".into())
+                            .size(px(30.))
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(8.))
+                            .border_1()
+                            .border_color(rgba(0))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(rgb(0x2a2a2a)))
+                            .when(self.confirm.is_none(), |d| d.tab_index(0).focus(|s| s.border_color(rgb(RING))))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .tooltip(tip(if open { "Close sidebar" } else { "Open sidebar" }))
+                            .child(icon("sidebar", 16., MUTED))
+                            .on_click(cx.listener(|t, _, _, cx| {
+                                t.change(|s| s.sidebar_open = !s.sidebar_open, cx)
+                            })),
+                    ),
             )
             .child(item(Page::Overview, "overview", "Overview"))
             .child(item(Page::Processes, "processes", "Processes"))
