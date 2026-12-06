@@ -2587,7 +2587,7 @@ impl Render for Rofiant {
                         .absolute()
                         .top(px(56. - 8. * (1. - moving.alert)))
                         .right(px(20.))
-                        .w(px(380.))
+                        .w(px(420.))
                         .opacity(moving.alert)
                         .occlude()
                         .p(px(16.))
@@ -2607,6 +2607,13 @@ impl Render for Rofiant {
                                 .mt(px(12.))
                                 .flex()
                                 .gap(px(8.))
+                                .child(self.button("alert-why", "Find out why", Kind::Primary).on_click(
+                                    cx.listener(|t, _, _, cx| {
+                                        t.alert = None;
+                                        t.diagnose(WINDOW);
+                                        t.go(Page::Overview, cx);
+                                    }),
+                                ))
                                 .child(self.button("alert-history", "See history", Kind::Outline).on_click(
                                     cx.listener(|t, _, _, cx| {
                                         t.alert = None;
@@ -2920,6 +2927,16 @@ mod tests {
         assert_eq!((saved[0].cause, saved[0].app.as_deref()), (monitor::Cause::Memory, Some("hog")));
         let alert = |cx: &mut VisualTestContext| app.read_with(cx, |t, _| t.alert.clone());
         assert!(alert(cx).is_some_and(|a| a.0.contains("hog was using the most")));
+        app.update(cx, |t, _| t.diagnosis = None);
+        click(cx, "alert-why");
+        assert!(alert(cx).is_none());
+        assert!(app.read_with(cx, |t, _| t.page == Page::Overview && t.diagnosis.is_some()));
+        click(cx, "History");
+        app.update(cx, |t, cx| {
+            t.alert = Some(("hi".into(), 5));
+            cx.notify();
+        });
+        cx.run_until_parked();
         click(cx, "alert-dismiss");
         assert!(alert(cx).is_none());
         app.update(cx, |t, _| t.settings.notify_app = false);
