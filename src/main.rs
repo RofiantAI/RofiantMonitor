@@ -38,6 +38,8 @@ const BRAND: u32 = 0xff6f61;
 const HOT: u32 = 0xffb547;
 
 static LIGHT: AtomicBool = AtomicBool::new(false);
+/// Whether the keyboard was used last. Outlines help there, but clutter things for a mouse.
+static KEYBOARD: AtomicBool = AtomicBool::new(false);
 static ZOOM: AtomicU32 = AtomicU32::new(100);
 
 /// Every size in the app goes through here, so the size setting scales all of it.
@@ -48,6 +50,10 @@ fn px(v: f32) -> Pixels {
 /// Every color is written as its dark version. The light theme swaps it here.
 fn rgb(dark: u32) -> gpui::Rgba {
     gpui::rgb(if LIGHT.load(Relaxed) { light(dark) } else { dark })
+}
+
+fn focus_ring(s: gpui::StyleRefinement, color: u32) -> gpui::StyleRefinement {
+    if KEYBOARD.load(Relaxed) { s.border_color(rgb(color)) } else { s }
 }
 
 fn light(dark: u32) -> u32 {
@@ -596,7 +602,7 @@ impl Rofiant {
                 .when(on, |d| d.bg(rgb(0x2a2a2a)))
                 .when(!on, |d| d.hover(|s| s.bg(rgb(0x1e1e1e)).text_color(rgb(FG))))
                 .when(self.confirm.is_none(), |d| {
-                    d.tab_index(0).focus(|s| s.border_color(rgb(RING)))
+                    d.tab_index(0).focus(|s| focus_ring(s, RING))
                 })
                 .child(icon(name, 16., if on { BRAND } else { MUTED }))
                 .map(|d| if open { d.child(div().flex_1().child(label)) } else { d.tooltip(tip(label)) })
@@ -652,7 +658,7 @@ impl Rofiant {
                             .border_color(rgba(0))
                             .cursor_pointer()
                             .hover(|s| s.bg(rgb(0x2a2a2a)))
-                            .when(self.confirm.is_none(), |d| d.tab_index(0).focus(|s| s.border_color(rgb(RING))))
+                            .when(self.confirm.is_none(), |d| d.tab_index(0).focus(|s| focus_ring(s, RING)))
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .tooltip(tip(if open { "Close sidebar" } else { "Open sidebar" }))
                             .child(icon("sidebar", 16., MUTED))
@@ -778,7 +784,7 @@ impl Rofiant {
                     .border_color(rgba(0))
                     .cursor_pointer()
                     .hover(|s| s.bg(rgb(0x363636)))
-                    .when(self.confirm.is_none(), |d| d.tab_index(0).focus(|s| s.border_color(rgb(RING))))
+                    .when(self.confirm.is_none(), |d| d.tab_index(0).focus(|s| focus_ring(s, RING)))
                     .child(picture)
                     .child(
                         div()
@@ -846,6 +852,62 @@ impl Rofiant {
             now.disk as f32 / disk_top,
             now.stall.io.is_some_and(|v| v >= 25.),
         ));
+
+        let share = |used: u64, total: u64| used as f32 / total.max(1) as f32;
+        let line = |f: &dyn Fn(&Sample) -> f32| self.history.iter().map(f).collect::<Vec<f32>>();
+        let mut lines = vec![
+            ("Processor", BRAND, line(&|s| s.cpu / 100.)),
+            ("Memory", FG, line(&|s| share(s.mem_used, s.mem_total))),
+        ];
+        if now.gpu.is_some() && self.settings.show_graphics {
+            lines.push(("Graphics", 0x8a8a8a, line(&|s| s.gpu.map_or(0., |g| g.busy / 100.))));
+        }
+        let see = |id: &'static str, label: &'static str, page: Page| {
+            div()
+                .id(id)
+                .debug_selector(move || id.into())
+                .mr(px(6.))
+                .px(px(6.))
+                .py(px(2.))
+                .rounded(px(6.))
+                .border_1()
+                .border_color(rgba(0))
+                .text_size(px(13.))
+                .text_color(rgb(MUTED))
+                .cursor_pointer()
+                .hover(|s| s.text_color(rgb(FG)))
+                .when(self.confirm.is_none(), |d| d.tab_index(0).focus(|s| focus_ring(s, RING)))
+                .child(label)
+                .on_click(cx.listener(move |t, _, _, cx| t.go(page, cx)))
+        };
+        let quiet = |text: &'static str| div().px(px(12.)).pb(px(8.)).text_size(px(14.)).child(text);
+        let item = |left: String, right: String, color: u32| {
+            div()
+                .px(px(12.))
+                .py(px(6.))
+                .flex()
+                .justify_between()
+                .gap(px(12.))
+                .text_size(px(14.))
+                .child(div().min_w_0().truncate().child(left))
+                .child(div().flex_none().text_size(px(13.)).text_color(rgb(color)).child(right))
+        };
+        let clock = history::now();
+        let slowdowns: Vec<_> = self
+            .events
+            .iter()
+            .rev()
+            .take(3)
+            .map(|e| item(history::title(e.cause).unwrap_or_default().into(), history::when(e.time, clock), MUTED))
+            .collect();
+        let checks = self.opt.as_ref().map(|o| &o.checks);
+        let problems: Vec<_> = checks
+            .into_iter()
+            .flatten()
+            .filter(|c| !c.good)
+            .take(3)
+            .map(|c| item(c.name.into(), "Needs a look".into(), HOT))
+            .collect();
 
         // With an answer on show there are more buttons, so they get their own line.
         let answered = self.diagnosis.is_some() && self.recheck.is_none();
@@ -951,6 +1013,108 @@ impl Rofiant {
                             ),
                     ),
             )
+            .child(
+                card()
+                    // Takes whatever height is left, so a tall window isn't half empty.
+                    .flex_grow()
+                    .min_h(px(200.))
+                    .p(px(8.))
+                    .child(
+                        div().flex().flex_none().items_center().justify_between().child(panel_title("The last minute")).child(
+                            div().flex().gap(px(16.)).pr(px(12.)).children(lines.iter().map(|(name, color, _)| {
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .text_size(px(13.))
+                                    .text_color(rgb(MUTED))
+                                    .child(div().w(px(12.)).h(px(3.)).rounded_full().bg(rgb(*color)))
+                                    .child(*name)
+                            })),
+                        ),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .flex()
+                            .px(px(12.))
+                            .gap(px(8.))
+                            .child(graph(lines))
+                            .child(
+                                div()
+                                    .w(px(36.))
+                                    .flex_none()
+                                    .flex()
+                                    .flex_col()
+                                    .justify_between()
+                                    .items_end()
+                                    .text_size(px(12.))
+                                    .line_height(px(12.))
+                                    .text_color(rgb(MUTED))
+                                    .children(["100%", "50%", "0%"]),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_none()
+                            .justify_between()
+                            .pl(px(12.))
+                            .pr(px(56.))
+                            .pt(px(4.))
+                            .pb(px(4.))
+                            .text_size(px(12.))
+                            .text_color(rgb(MUTED))
+                            .child("1 minute ago")
+                            .child("Now"),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .flex()
+                    .gap(px(16.))
+                    .child(
+                        card()
+                            .flex_1()
+                            .min_w_0()
+                            .p(px(8.))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(panel_title("Recent slowdowns"))
+                                    .when(!slowdowns.is_empty(), |d| d.child(see("see-history", "See all", Page::History))),
+                            )
+                            .map(|d| {
+                                if slowdowns.is_empty() {
+                                    d.child(quiet("None so far"))
+                                } else {
+                                    d.children(slowdowns)
+                                }
+                            }),
+                    )
+                    .child(
+                        card()
+                            .w(px(320.))
+                            .p(px(8.))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(panel_title("Checkup"))
+                                    .child(see("see-optimize", "Open", Page::Optimize)),
+                            )
+                            .map(|d| match checks {
+                                None => d.child(quiet("Checking")),
+                                Some(_) if problems.is_empty() => d.child(quiet("Everything looks good")),
+                                Some(_) => d.children(problems),
+                            }),
+                    ),
+            )
             .into_any_element()
     }
 
@@ -1036,7 +1200,7 @@ impl Rofiant {
                 .cursor_pointer()
                 .text_color(rgb(if on { FG } else { MUTED }))
                 .hover(|s| s.text_color(rgb(FG)))
-                .when(self.confirm.is_none(), |d| d.tab_index(0).focus(|s| s.underline()))
+                .when(self.confirm.is_none(), |d| d.tab_index(0).focus(|s| if KEYBOARD.load(Relaxed) { s.underline() } else { s }))
                 .child(format!("{id}{arrow}"))
                 .on_click(cx.listener(move |t, _, _, cx| {
                     // Names start A to Z, numbers start at the biggest.
@@ -1229,7 +1393,7 @@ impl Rofiant {
                 .border_1()
                 .border_color(rgba(0))
                 .when(self.confirm.is_none(), |list| {
-                    list.track_focus(&self.process_focus).focus(|s| s.border_color(rgb(RING)))
+                    list.track_focus(&self.process_focus).focus(|s| focus_ring(s, RING))
                 })
                 .on_key_down(cx.listener(Self::on_process_key))
                 .into_any_element()
@@ -1794,7 +1958,7 @@ fn button(id: impl Into<ElementId>, label: impl Into<SharedString>, kind: Kind, 
         .when_some(bg, |d, c| d.bg(rgb(c)))
         .hover(move |s| s.bg(rgb(hover)))
         .active(|s| s.opacity(0.8))
-        .when(tab, |d| d.tab_index(0).focus(|s| s.border_color(rgb(FG))))
+        .when(tab, |d| d.tab_index(0).focus(|s| focus_ring(s, FG)))
         .child(label.into())
 }
 
@@ -1944,6 +2108,40 @@ fn tip(text: &'static str) -> impl Fn(&mut Window, &mut App) -> gpui::AnyView {
     move |_, cx| cx.new(|_| Tip(text)).into()
 }
 
+/// Lines from 0 to 1 over the last minute, with the newest reading on the right.
+fn graph(lines: Vec<(&'static str, u32, Vec<f32>)>) -> impl IntoElement {
+    gpui::canvas(
+        |_, _, _| {},
+        move |b: Bounds<Pixels>, _, window, _| {
+            // Lined up with the middle of the labels beside it.
+            let (top, bottom) = (b.top() + px(6.), b.bottom() - px(6.));
+            for part in [0., 0.5, 1.] {
+                let y = top + (bottom - top) * part;
+                let rule = Bounds::from_corners(gpui::point(b.left(), y), gpui::point(b.right(), y + gpui::px(1.)));
+                window.paint_quad(gpui::fill(rule, rgb(BORDER)));
+            }
+            let step = b.size.width / (WINDOW - 1) as f32;
+            // The first is the most important, so it's drawn last, on top.
+            for (_, color, points) in lines.iter().rev() {
+                if points.len() < 2 {
+                    continue;
+                }
+                let mut path = gpui::PathBuilder::stroke(px(2.));
+                for (i, value) in points.iter().enumerate() {
+                    let x = b.right() - step * (points.len() - 1 - i) as f32;
+                    let at = gpui::point(x, bottom - (bottom - top) * value.clamp(0., 1.));
+                    if i == 0 { path.move_to(at) } else { path.line_to(at) }
+                }
+                if let Ok(path) = path.build() {
+                    window.paint_path(path, rgb(*color));
+                }
+            }
+        },
+    )
+    .flex_1()
+    .h_full()
+}
+
 fn drag_area(id: &'static str) -> Stateful<Div> {
     div()
         .id(id)
@@ -1975,7 +2173,7 @@ fn switch(id: impl Into<ElementId>, on: bool, slide: f32, tab: bool) -> Stateful
         .border_color(rgba(0))
         .cursor_pointer()
         .bg(rgb(if on { BRAND } else { 0x4a4a4a }))
-        .when(tab, |d| d.tab_index(0).focus(|s| s.border_color(rgb(FG))))
+        .when(tab, |d| d.tab_index(0).focus(|s| focus_ring(s, FG)))
         .child(div().size(px(18.)).ml(px(16. * slide)).rounded_full().bg(rgb(0xffffff)))
 }
 
@@ -2030,9 +2228,16 @@ impl Render for Rofiant {
             .id("root")
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::on_key))
-            .on_action(|_: &Tab, window, _| window.focus_next())
-            .on_action(|_: &TabPrev, window, _| window.focus_prev())
+            .on_action(|_: &Tab, window, _| {
+                KEYBOARD.store(true, Relaxed);
+                window.focus_next()
+            })
+            .on_action(|_: &TabPrev, window, _| {
+                KEYBOARD.store(true, Relaxed);
+                window.focus_prev()
+            })
             .capture_any_mouse_down(|e, window, cx| {
+                KEYBOARD.store(false, Relaxed);
                 // This window draws its own frame, so it handles its own resize edges.
                 let edge = resize_edge(e.position, window.viewport_size());
                 if let (MouseButton::Left, Some(edge)) = (e.button, edge) {
@@ -2313,6 +2518,9 @@ mod tests {
             assert!(app.read_with(cx, |t, _| t.page == Page::Optimize));
             click(cx, "cancel");
         }
+        click(cx, "Overview");
+        click(cx, "see-optimize");
+        assert!(app.read_with(cx, |t, _| t.page == Page::Optimize));
         click(cx, "Overview");
         click(cx, "app-0");
         assert!(app.read_with(cx, |t, _| t.page == Page::Processes && !t.shown.is_empty()));
