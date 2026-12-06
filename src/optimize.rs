@@ -1,4 +1,4 @@
-use std::{collections::BTreeMap, env, fs, io, path::{Path, PathBuf}, process::Command};
+use std::{collections::BTreeMap, env, ffi::{CString, OsStr}, fs, io, os::unix::ffi::OsStrExt, path::{Path, PathBuf}, process::Command};
 
 #[derive(Clone, Default)]
 pub struct State {
@@ -110,7 +110,11 @@ fn startup_apps() -> Vec<Startup> {
             }
         }
     }
-    found.into_values().filter_map(|p| parse_startup(&fs::read_to_string(&p).ok()?, p)).collect()
+    let desktops = env::var("XDG_CURRENT_DESKTOP").unwrap_or_default();
+    let path = env::var_os("PATH").unwrap_or_default();
+    found.into_values().filter_map(|p| {
+        parse_startup(&fs::read_to_string(&p).ok()?, p, &desktops, &path)
+    }).collect()
 }
 
 pub fn main_group(text: &str) -> impl Iterator<Item = (&str, &str)> {
@@ -122,14 +126,38 @@ pub fn main_group(text: &str) -> impl Iterator<Item = (&str, &str)> {
         .map(|(k, v)| (k.trim(), v.trim()))
 }
 
-fn parse_startup(text: &str, source: PathBuf) -> Option<Startup> {
+fn parse_startup(text: &str, source: PathBuf, desktops: &str, path: &OsStr) -> Option<Startup> {
     let get = |key| main_group(text).find(|(k, _)| *k == key).map(|(_, v)| v);
     // NoDisplay marks desktop plumbing such as the keyring. Turning it off breaks things.
     if get("NoDisplay") == Some("true") || get("Exec").is_none() {
         return None;
     }
+    let matches_desktop = |allowed: &str| {
+        desktops.split(':').filter(|d| !d.is_empty()).any(|d| allowed.split(';').any(|item| item == d))
+    };
+    if get("OnlyShowIn").is_some_and(|allowed| !matches_desktop(allowed))
+        || get("NotShowIn").is_some_and(matches_desktop)
+        || get("TryExec").is_some_and(|program| !can_execute(Path::new(program), path))
+    {
+        return None;
+    }
     let off = get("Hidden") == Some("true") || get("X-GNOME-Autostart-enabled") == Some("false");
     Some(Startup { name: get("Name")?.to_string(), enabled: !off, source })
+}
+
+fn can_execute(program: &Path, path: &OsStr) -> bool {
+    let executable = |p: &Path| {
+        p.is_file() && CString::new(p.as_os_str().as_bytes()).is_ok_and(|path| {
+            // Check execution permission for the current effective user.
+            unsafe { libc::faccessat(libc::AT_FDCWD, path.as_ptr(), libc::X_OK, libc::AT_EACCESS) == 0 }
+        })
+    };
+    if program.is_absolute() {
+        executable(program)
+    } else {
+        program.file_name() == Some(program.as_os_str())
+            && env::split_paths(path).any(|dir| executable(&dir.join(program)))
+    }
 }
 
 fn with_enabled(text: &str, enabled: bool) -> String {
@@ -174,13 +202,25 @@ mod tests {
     #[test]
     fn startup_switch_round_trips() {
         let src = "[Desktop Entry]\nName=Chat\nExec=chat\nX-GNOME-Autostart-enabled=true\n[Desktop Action x]\nName=Other\nHidden=keep\n";
-        let on = |t: &str| parse_startup(t, PathBuf::new()).unwrap().enabled;
+        let on = |t: &str| parse_startup(t, PathBuf::new(), "", OsStr::new("")).unwrap().enabled;
         assert!(on(src));
         let off = with_enabled(src, false);
         assert!(!on(&off));
         assert!(off.contains("Hidden=keep"), "other groups are left alone");
         assert!(on(&with_enabled(&off, true)));
-        assert!(parse_startup("[Desktop Entry]\nName=Keys\nExec=k\nNoDisplay=true\n", PathBuf::new()).is_none());
+        assert!(parse_startup("[Desktop Entry]\nName=Keys\nExec=k\nNoDisplay=true\n", PathBuf::new(), "", OsStr::new("")).is_none());
+    }
+
+    #[test]
+    fn respects_desktop_and_executable_requirements() {
+        let entry = "[Desktop Entry]\nName=Example\nExec=example\n";
+        let parse = |extra: &str, desktops: &str| {
+            parse_startup(&format!("{entry}{extra}"), PathBuf::new(), desktops, OsStr::new("/usr/bin"))
+        };
+        assert!(parse("OnlyShowIn=KDE;\n", "GNOME").is_none());
+        assert!(parse("OnlyShowIn=KDE;\n", "Plasma:KDE").is_some());
+        assert!(parse("NotShowIn=GNOME;\n", "GNOME").is_none());
+        assert!(parse("TryExec=missing-rofiant-test-executable\n", "KDE").is_none());
     }
 
     #[test]
