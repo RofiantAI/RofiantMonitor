@@ -89,6 +89,7 @@ impl AssetSource for Icons {
             "history" => r#"<path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5M12 7v5l4 2"/>"#,
             "optimize" => r#"<path d="M13 2 3 14h9l-1 8 10-12h-9l1-8z"/>"#,
             "settings" => r#"<path d="M21 4h-7M10 4H3M21 12h-9M8 12H3M21 20h-5M12 20H3M14 2v4M8 10v4M16 18v4"/>"#,
+            "about" => r#"<circle cx="12" cy="12" r="10"/><path d="M12 16v-4M12 8h.01"/>"#,
             "sidebar" => r#"<rect width="18" height="18" x="3" y="3" rx="2"/><path d="M9 3v18"/>"#,
             "search" => r#"<circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/>"#,
             _ => return Ok(None),
@@ -117,6 +118,7 @@ enum Page {
     History,
     Optimize,
     Settings,
+    About,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -223,6 +225,8 @@ struct Rofiant {
     process_focus: FocusHandle,
     process_scroll: UniformListScrollHandle,
     logo: Arc<Image>,
+    big_logo: Arc<Image>,
+    pc: Vec<(&'static str, String)>,
     /// Window managers handle minimizing and maximizing themselves.
     window_manager: bool,
     installed: HashMap<String, apps::App>,
@@ -291,6 +295,11 @@ impl Rofiant {
                 ImageFormat::Png,
                 include_bytes!("../assets/logo.png").to_vec(),
             )),
+            big_logo: Arc::new(Image::from_bytes(
+                ImageFormat::Png,
+                include_bytes!("../assets/logo-large.png").to_vec(),
+            )),
+            pc: monitor::pc_details(),
             window_manager: is_window_manager(&std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default()),
             installed: HashMap::new(),
             page: if settings.start_on_processes { Page::Processes } else { Page::Overview },
@@ -653,7 +662,8 @@ impl Rofiant {
             .child(item(Page::History, "history", "History"))
             .child(item(Page::Optimize, "optimize", "Optimize"))
             .child(div().flex_1())
-            .child(item(Page::Settings, "settings", "Settings").mb(px(8.)))
+            .child(item(Page::Settings, "settings", "Settings"))
+            .child(item(Page::About, "about", "About").mb(px(8.)))
     }
 
     /// An app's friendly name and icon, or its first letter if it has none.
@@ -1535,14 +1545,8 @@ impl Rofiant {
                     toggle("confirm-end", s.confirm_end, |s, v| s.confirm_end = v),
                 ),
             ]))
-            .child(section("About"))
+            .child(section("Start over"))
             .child(group(vec![
-                row(
-                    "Rofiant Monitor",
-                    concat!("Version ", env!("CARGO_PKG_VERSION")),
-                    self.button("github", "View on GitHub", Kind::Outline)
-                        .on_click(|_, _, cx| cx.open_url(env!("CARGO_PKG_REPOSITORY"))),
-                ),
                 row(
                     "Reset all settings",
                     "Go back to how everything started",
@@ -1550,6 +1554,100 @@ impl Rofiant {
                         .on_click(cx.listener(|t, _, window, cx| t.ask(Confirm::Reset, window, cx))),
                 ),
             ]))
+            .into_any_element()
+    }
+
+    fn about_page(&self, cx: &mut Context<Self>) -> AnyElement {
+        const REPO: &str = env!("CARGO_PKG_REPOSITORY");
+        const VERSION: &str = concat!("Version ", env!("CARGO_PKG_VERSION"));
+        let snail = img(self.big_logo.clone()).size(px(96.)).flex_none().relative();
+        let snail = if self.settings.animations {
+            // It's a snail, so it takes its time.
+            snail
+                .with_animation(
+                    "snail",
+                    Animation::new(Duration::from_millis(1200)).with_easing(gpui::ease_out_quint()),
+                    |d, t| d.left(px(-36. * (1. - t))),
+                )
+                .into_any_element()
+        } else {
+            snail.into_any_element()
+        };
+        let link = |id: &'static str, label: &'static str, kind: Kind, path: &'static str| {
+            self.button(id, label, kind).on_click(move |_, _, cx| cx.open_url(&format!("{REPO}{path}")))
+        };
+        let rows = |items: Vec<Div>| {
+            card().children(items.into_iter().enumerate().map(|(i, r)| {
+                r.when(i > 0, |d| d.border_t_1().border_color(rgb(BORDER)))
+            }))
+        };
+        let quiet = |text: String| div().text_size(px(13.)).text_color(rgb(MUTED)).child(text);
+
+        page()
+            .child(
+                div()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap(px(24.))
+                    .py(px(8.))
+                    .child(snail)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .text_size(px(28.))
+                                    .line_height(px(34.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child("Rofiant Monitor"),
+                            )
+                            .child(div().mt(px(2.)).text_size(px(15.)).child("Find out why your PC just lagged."))
+                            .child(div().mt(px(6.)).text_size(px(13.)).text_color(rgb(MUTED)).child(VERSION)),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .flex()
+                    .gap(px(8.))
+                    .mb(px(8.))
+                    .child(link("github", "View on GitHub", Kind::Primary, ""))
+                    .child(link("report", "Report a problem", Kind::Outline, "/issues/new")),
+            )
+            .child(section("Good to know"))
+            .child(rows(vec![
+                row("Private", "Everything stays on your PC. No accounts, ads or tracking.", div()),
+                row("Free and open source", "Anyone can use it, change it and share it.", link("license", "Read the license", Kind::Outline, "/blob/main/LICENSE")),
+                row("Why a snail?", "It's what a slow PC feels like. Its shell is the last minute, and the dark part is the moment it lagged.", div()),
+            ]))
+            .child(
+                div()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(section("Your PC"))
+                    .child(self.button("copy-details", "Copy", Kind::Outline).on_click(cx.listener(
+                        |t, _, _, cx| {
+                            let mut text = format!("Rofiant Monitor: {VERSION}\n");
+                            for (name, value) in &t.pc {
+                                text.push_str(&format!("{name}: {value}\n"));
+                            }
+                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+                            t.notice = Some("Copied. Paste it into your report.".into());
+                            cx.notify();
+                        },
+                    ))),
+            )
+            .child(rows(self.pc.iter().map(|(name, value)| row(*name, "", quiet(value.clone()))).collect()))
+            .child(section("Made with"))
+            .child(rows(
+                [("GPUI", "The interface, from the makers of Zed"), ("Inter", "The font"), ("Lucide", "The icons")]
+                    .map(|(name, what)| row(name, "", quiet(what.into())))
+                    .into(),
+            ))
             .into_any_element()
     }
 
@@ -1881,6 +1979,7 @@ impl Render for Rofiant {
             Page::History => self.history_page(cx),
             Page::Optimize => self.optimize(cx),
             Page::Settings => self.settings_page(cx),
+            Page::About => self.about_page(cx),
         };
         div()
             .id("root")
@@ -2197,6 +2296,12 @@ mod tests {
         click(cx, "clear-history");
         click(cx, "confirm");
         assert!(history::load().is_empty());
+
+        click(cx, "About");
+        click(cx, "copy-details");
+        let copied = cx.read_from_clipboard().and_then(|c| c.text()).unwrap();
+        assert!(copied.contains(env!("CARGO_PKG_VERSION")) && copied.contains("Kernel: "), "{copied}");
+        click(cx, "dismiss");
 
         click(cx, "Settings");
         click(cx, "°F");

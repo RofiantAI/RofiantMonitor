@@ -448,6 +448,28 @@ fn window_leader(samples: &[Sample], end: usize, key: impl Fn(&AppUse) -> f64) -
         .map(|(name, total)| (name, total / 3.))
 }
 
+/// What someone would need to know to help with a problem on this PC.
+pub fn pc_details() -> Vec<(&'static str, String)> {
+    let cpu = fs::read_to_string("/proc/cpuinfo").ok().and_then(|t| {
+        let line = t.lines().find(|l| l.starts_with("model name"))?;
+        Some(line.split_once(':')?.1.trim().to_string())
+    });
+    let mut sys = System::new();
+    sys.refresh_memory();
+    let gpu = read_gpu(Path::new("/sys/class/drm")).map(|g| bytes(g.mem_total));
+    [
+        ("System", System::long_os_version()),
+        ("Kernel", System::kernel_version()),
+        ("Desktop", std::env::var("XDG_CURRENT_DESKTOP").ok()),
+        ("Processor", cpu),
+        ("Memory", Some(bytes(sys.total_memory()))),
+        ("Graphics memory", gpu),
+    ]
+    .into_iter()
+    .filter_map(|(name, value)| Some((name, value.filter(|v| !v.is_empty())?)))
+    .collect()
+}
+
 pub fn degrees(celsius: f32, fahrenheit: bool) -> String {
     if fahrenheit { format!("{:.0}°F", celsius * 1.8 + 32.) } else { format!("{celsius:.0}°C") }
 }
