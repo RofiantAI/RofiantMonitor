@@ -1,11 +1,12 @@
-use std::{collections::HashMap, fs, os::unix::fs::MetadataExt, path::Path, time::Instant};
-use sysinfo::{Components, Pid, ProcessRefreshKind, ProcessesToUpdate, Signal, System, UpdateKind};
+use std::{collections::HashMap, fs, os::{fd::{AsRawFd, FromRawFd, OwnedFd}, unix::fs::MetadataExt}, path::Path, time::Instant};
+use sysinfo::{Components, Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 
 pub const WINDOW: usize = 60;
 
 #[derive(Clone)]
 pub struct Proc {
     pub pid: Pid,
+    /// Kernel clock ticks since boot, from /proc/<pid>/stat.
     pub start: u64,
     pub name: String,
     /// Share of the whole processor, 0-100.
@@ -99,17 +100,19 @@ impl Monitor {
             .values()
             // pid 2 is kthreadd: its children are kernel threads, not apps.
             .filter(|p| p.pid().as_u32() != 2 && p.parent().map(Pid::as_u32) != Some(2))
-            .map(|p| {
+            .filter_map(|p| {
+                let pid = p.pid();
+                let start = process_start(pid).ok()?;
                 let d = p.disk_usage();
-                Proc {
+                Some(Proc {
                     pid: p.pid(),
-                    start: p.start_time(),
+                    start,
                     name: app_name(p),
                     cpu: (p.cpu_usage() / cores).min(100.),
                     mem: p.memory().saturating_sub(shared_memory(p.pid())),
                     io: ((d.read_bytes + d.written_bytes) as f64 / secs) as u64,
-                    mine: owner(&p.pid().to_string()) == me,
-                }
+                    mine: owner(&pid.to_string()) == me,
+                })
             })
             .collect();
 
@@ -269,6 +272,13 @@ fn top_apps(procs: &[Proc]) -> Vec<AppUse> {
         }
     }
     keep
+
+fn process_start(pid: Pid) -> std::io::Result<u64> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat"))?;
+    stat.rsplit_once(')')
+        .and_then(|(_, fields)| fields.split_whitespace().nth(19))
+        .and_then(|start| start.parse().ok())
+        .ok_or_else(|| std::io::ErrorKind::InvalidData.into())
 }
 
 /// Ends a process only if it is still the one the user picked: Linux reuses pids.
@@ -280,21 +290,24 @@ pub fn end_process(target: &Proc, force: bool) -> Result<(), String> {
     if SESSION.contains(&target.name.as_str()) {
         return Err(format!("{} runs your desktop session. Ending it would log you out.", target.name));
     }
-    let mut sys = System::new();
-    sys.refresh_processes_specifics(
-        ProcessesToUpdate::Some(&[target.pid]),
-        true,
-        ProcessRefreshKind::nothing(),
-    );
-    match sys.process(target.pid) {
-        Some(p) if p.start_time() == target.start => {
-            let signal = if force { Signal::Kill } else { Signal::Term };
-            match p.kill_with(signal) {
-                Some(true) => Ok(()),
-                _ => Err(format!("{} belongs to the system, so it can't be ended from here.", target.name)),
-            }
-        }
-        _ => Err(format!("{} has already closed.", target.name)),
+    // Hold the kernel's process reference before checking the sampled identity.
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, target.pid.as_u32() as libc::pid_t, 0u32) };
+    if fd < 0 {
+        return Err(format!("Couldn't open a handle for {}: {}", target.name, std::io::Error::last_os_error()));
+    }
+    // A successful pidfd_open returns a new descriptor owned by this call.
+    let fd = unsafe { OwnedFd::from_raw_fd(fd as libc::c_int) };
+    if process_start(target.pid).ok() != Some(target.start) {
+        return Err(format!("{} has already closed.", target.name));
+    }
+    let signal = if force { libc::SIGKILL } else { libc::SIGTERM };
+    let result = unsafe {
+        libc::syscall(libc::SYS_pidfd_send_signal, fd.as_raw_fd(), signal, std::ptr::null::<libc::siginfo_t>(), 0u32)
+    };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(format!("Couldn't end {}: {}", target.name, std::io::Error::last_os_error()))
     }
 }
 
@@ -532,9 +545,7 @@ mod tests {
     fn ends_only_the_chosen_process() {
         let mut child = std::process::Command::new("sleep").arg("60").spawn().unwrap();
         let pid = Pid::from_u32(child.id());
-        let mut sys = System::new();
-        sys.refresh_processes_specifics(ProcessesToUpdate::Some(&[pid]), true, ProcessRefreshKind::nothing());
-        let start = sys.process(pid).unwrap().start_time();
+        let start = process_start(pid).unwrap();
         let mut p = Proc { pid, start: start + 100, name: "sleep".into(), cpu: 0., mem: 0, io: 0, mine: true };
         assert!(end_process(&p, false).is_err(), "reused pid must be refused");
         assert!(child.try_wait().unwrap().is_none());
