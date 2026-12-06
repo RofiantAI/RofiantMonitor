@@ -6,7 +6,7 @@ mod settings;
 use gpui::{
     AnyElement, App, Application, AssetSource, Bounds, Context, Div, ElementId, FocusHandle,
     FontWeight, Image, ImageFormat, KeyBinding, KeyDownEvent, MouseButton, Pixels,
-    Point, ResizeEdge, SharedString, Size, Stateful, TitlebarOptions, Window, WindowBounds,
+    Point, ResizeEdge, ScrollStrategy, SharedString, Size, Stateful, TitlebarOptions, UniformListScrollHandle, Window, WindowBounds,
     WindowDecorations, WindowOptions, actions, div, img, prelude::*, rgba,
     size, svg, uniform_list,
 };
@@ -155,6 +155,8 @@ enum Kind {
 struct Rofiant {
     focus: FocusHandle,
     search_focus: FocusHandle,
+    process_focus: FocusHandle,
+    process_scroll: UniformListScrollHandle,
     logo: Arc<Image>,
     installed: HashMap<String, apps::App>,
     page: Page,
@@ -212,6 +214,8 @@ impl Rofiant {
         Self {
             focus,
             search_focus: cx.focus_handle().tab_index(0).tab_stop(true),
+            process_focus: cx.focus_handle().tab_index(0).tab_stop(true),
+            process_scroll: UniformListScrollHandle::new(),
             logo: Arc::new(Image::from_bytes(
                 ImageFormat::Png,
                 include_bytes!("../assets/logo.png").to_vec(),
@@ -759,6 +763,28 @@ impl Rofiant {
         self.shown = v;
     }
 
+    fn on_process_key(&mut self, e: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if self.confirm.is_some() || self.shown.is_empty() {
+            return;
+        }
+        let last = self.shown.len() - 1;
+        let current = self.selected.and_then(|key| {
+            self.shown.iter().position(|p| (p.pid, p.start) == key)
+        });
+        let next = match e.keystroke.key.as_str() {
+            "up" => current.map_or(last, |i| i.saturating_sub(1)),
+            "down" => current.map_or(0, |i| (i + 1).min(last)),
+            "home" => 0,
+            "end" => last,
+            _ => return,
+        };
+        let process = &self.shown[next];
+        self.selected = Some((process.pid, process.start));
+        self.process_scroll.scroll_to_item(next, ScrollStrategy::Top);
+        cx.stop_propagation();
+        cx.notify();
+    }
+
     fn processes(&mut self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         self.refresh_shown();
         let typing = self.search_focus.is_focused(window);
@@ -802,7 +828,7 @@ impl Rofiant {
                     .child(
                         div()
                             .id("search")
-                            .track_focus(&self.search_focus)
+                            .when(self.confirm.is_none(), |d| d.track_focus(&self.search_focus))
                             .on_key_down(cx.listener(Self::on_search_key))
                             .on_mouse_down(
                                 MouseButton::Left,
@@ -942,7 +968,8 @@ impl Rofiant {
                                     } else {
                                         format!("{}/s", bytes(p.io))
                                     }))
-                                    .on_click(cx.listener(move |t, _, _, cx| {
+                                    .on_click(cx.listener(move |t, _, window, cx| {
+                                        window.focus(&t.process_focus);
                                         t.selected = Some(key);
                                         cx.notify();
                                     }))
@@ -950,7 +977,15 @@ impl Rofiant {
                             .collect()
                     }),
                 )
-                .flex_1(),
+                .track_scroll(self.process_scroll.clone())
+                .flex_1()
+                .min_h_0()
+                .border_1()
+                .border_color(rgba(0))
+                .when(self.confirm.is_none(), |list| {
+                    list.track_focus(&self.process_focus).focus(|s| s.border_color(rgb(RING)))
+                })
+                .on_key_down(cx.listener(Self::on_process_key)),
             )
             .into_any_element()
     }
@@ -1580,13 +1615,14 @@ mod tests {
         assert!(app.read_with(cx, |t, _| t.selected.is_none() && t.confirm.is_none()));
         assert!(child.try_wait().unwrap().is_none());
 
-        app.update_in(cx, |t, _, cx| {
+        app.update_in(cx, |t, window, cx| {
             t.search = key.0.to_string();
+            window.focus(&t.search_focus);
             cx.notify();
         });
         cx.run_until_parked();
-        cx.simulate_click(point(px(400.), end.bottom() + px(60.)), Modifiers::default());
-        cx.run_until_parked();
+        // From search, Tab passes Clear, End, and the four sort headers.
+        cx.simulate_keystrokes("tab tab tab tab tab tab tab down");
         assert_eq!(app.read_with(cx, |t, _| t.selected), Some(key));
 
         click(cx, "end");
