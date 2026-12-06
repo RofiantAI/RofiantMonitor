@@ -309,6 +309,8 @@ struct Rofiant {
     /// What to say about a slowdown, and the seconds left to show it.
     alert: Option<(SharedString, usize)>,
     last_desktop: Option<Instant>,
+    /// Held while a game is open.
+    fastest: Option<optimize::Fastest>,
 }
 
 impl Rofiant {
@@ -382,6 +384,7 @@ impl Rofiant {
             active: true,
             alert: None,
             last_desktop: None,
+            fastest: None,
             motion: Motion {
                 page: (if settings.start_on_processes { Page::Processes } else { Page::Overview }, None),
                 sidebar: (settings.sidebar_open, None),
@@ -409,6 +412,7 @@ impl Rofiant {
             self.history.pop_front();
         }
         self.procs = procs;
+        self.game_mode();
         // Counts down in the background too: on a tiled desktop it's often in view but not in use.
         self.alert = self.alert.take().filter(|a| a.1 > 1).map(|(text, left)| (text, left - 1));
         self.spot(cx);
@@ -421,6 +425,20 @@ impl Rofiant {
             self.diagnose(count);
         }
         cx.notify();
+    }
+
+    fn game_mode(&mut self) {
+        // Tests must not change the developer's own power mode.
+        let wanted = self.settings.game_mode && self.has_fastest() && !cfg!(test);
+        if !wanted || !monitor::game_running(&self.procs) {
+            self.fastest = None;
+        } else if self.fastest.is_none() && !gpu::on_battery(std::path::Path::new("/sys")) {
+            self.fastest = optimize::Fastest::hold();
+        }
+    }
+
+    fn has_fastest(&self) -> bool {
+        self.opt.as_ref().is_some_and(|o| o.modes.iter().any(|m| m == "performance"))
     }
 
     /// Adds a slowdown to the history when one starts.
@@ -1708,11 +1726,23 @@ impl Rofiant {
                     ),
                 );
             }
-            out = out.child(section("Speed")).child(card().child(row(
-                "Power mode",
-                "Fastest uses more power and makes more heat.",
-                seg,
-            )));
+            let on = self.settings.game_mode;
+            let detail = if self.fastest.is_some() {
+                "A game is open, so Fastest is on until you close it"
+            } else {
+                "Switches to Fastest while a game is open, unless you're on battery"
+            };
+            let flip = self.switch("game-mode", on, self.confirm.is_none(), cx, move |t, cx| {
+                t.change(|s| s.game_mode = !on, cx);
+                t.game_mode();
+            });
+            out = out.child(section("Speed")).child(
+                card()
+                    .child(row("Power mode", "Fastest uses more power and makes more heat.", seg))
+                    .when(self.has_fastest(), |d| {
+                        d.child(row("Game mode", detail, flip).border_t_1().border_color(rgb(BORDER)))
+                    }),
+            );
         }
 
         let mut list = card();

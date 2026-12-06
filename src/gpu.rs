@@ -117,7 +117,7 @@ fn may_read_nvidia(sys: &Path) -> bool {
     !cards.is_empty() && !cards.iter().any(|d| asleep(d)) && !(sleepy && on_battery(sys))
 }
 
-fn on_battery(sys: &Path) -> bool {
+pub fn on_battery(sys: &Path) -> bool {
     list(&sys.join("class/power_supply")).iter().any(|p| {
         // Mice and headsets have batteries too, which are marked as a device's.
         text(&p.join("type")) == "Battery"

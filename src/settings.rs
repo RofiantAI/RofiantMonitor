@@ -47,6 +47,7 @@ settings! {
     notify_app: bool = true,
     notify_desktop: bool = true,
     auto_update_check: bool = true,
+    game_mode: bool = true,
 }
 
 fn path() -> Option<PathBuf> {

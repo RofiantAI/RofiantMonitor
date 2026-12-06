@@ -1,4 +1,4 @@
-use std::{collections::BTreeMap, env, ffi::{CString, OsStr}, fs, io, os::unix::ffi::OsStrExt, path::{Path, PathBuf}, process::Command};
+use std::{collections::BTreeMap, env, ffi::{CString, OsStr}, fs, io, os::unix::ffi::OsStrExt, path::{Path, PathBuf}, process::{ChildStdin, Command, Stdio}};
 
 #[derive(Clone, Default)]
 pub struct State {
@@ -329,6 +329,27 @@ fn parse_blame(text: &str) -> Vec<(String, String)> {
         .collect()
 }
 
+/// Keeps the fastest power mode on until this is dropped. The mode from before then comes back by itself.
+#[allow(dead_code)] // Only kept to be dropped.
+pub struct Fastest(Option<ChildStdin>);
+
+impl Fastest {
+    pub fn hold() -> Option<Self> {
+        // `cat` runs until its input closes, which happens even if Rofiant crashes.
+        let mut child = Command::new("powerprofilesctl")
+            .args(["launch", "-p", "performance", "-i", "Rofiant", "-r", "Playing a game", "cat"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .ok()?;
+        let input = child.stdin.take();
+        // Finished programs stay in the process list until they're waited for.
+        std::thread::spawn(move || child.wait());
+        Some(Self(input))
+    }
+}
+
 pub fn set_mode(mode: &str) -> Result<(), String> {
     run("powerprofilesctl", &["set", mode]).map(drop)
 }
@@ -593,6 +614,20 @@ mod tests {
         assert_eq!(gpu_slot(&drm), Some(true), "the board being wider is fine");
         link("pci/board/port", "4\n", "16\n");
         assert_eq!(gpu_slot(&drm), Some(false));
+    }
+
+    #[test]
+    #[ignore = "changes the power mode for a moment"]
+    fn holds_the_fastest_mode() {
+        let mode = || run("powerprofilesctl", &["get"]).unwrap().trim().to_string();
+        let wait = || std::thread::sleep(std::time::Duration::from_secs(2));
+        let before = mode();
+        let hold = Fastest::hold();
+        wait();
+        assert_eq!(mode(), "performance");
+        drop(hold);
+        wait();
+        assert_eq!(mode(), before);
     }
 
     #[test]

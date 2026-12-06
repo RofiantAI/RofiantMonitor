@@ -239,6 +239,15 @@ fn by_app(procs: &[Proc]) -> Vec<AppUse> {
     map.into_iter().map(|(n, a)| AppUse { name: n.to_string(), ..a }).collect()
 }
 
+/// Whether a game is open: anything started from Steam, or a Windows program.
+// shortcut: misses Linux games from outside Steam, such as Minecraft.
+pub fn game_running(procs: &[Proc]) -> bool {
+    procs.iter().filter(|p| p.mine).any(|p| {
+        p.name.starts_with("wineserver")
+            || p.name == "reaper" && fs::read_to_string(format!("/proc/{}/cmdline", p.pid)).is_ok_and(|c| c.contains("SteamLaunch"))
+    })
+}
+
 /// The apps taking the biggest share of processor and memory together.
 pub fn heaviest(procs: &[Proc], mem_total: u64, count: usize) -> Vec<AppUse> {
     let share = |a: &AppUse| a.cpu as f64 / 100. + a.mem as f64 / mem_total.max(1) as f64;
