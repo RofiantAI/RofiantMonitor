@@ -2108,7 +2108,7 @@ impl Rofiant {
         let (title, detail, control) = match &self.dupes {
             Dupes::Ready => (
                 "Find files you have more than once".to_string(),
-                "Looks through your home folder for copies over 1 MB".to_string(),
+                "Checks your pictures, videos, music, documents and downloads".to_string(),
                 scan("Scan", Kind::Primary),
             ),
             Dupes::Scanning => (
@@ -2117,7 +2117,7 @@ impl Rofiant {
                 spinner("comparing", MUTED, self.settings.animations),
             ),
             Dupes::Found(groups) if groups.is_empty() => {
-                ("No duplicates".into(), "Every file over 1 MB is one of a kind".into(), scan("Scan again", Kind::Outline))
+                ("No duplicates".into(), "None of your files over 1 MB are the same".into(), scan("Scan again", Kind::Outline))
             }
             Dupes::Found(groups) => {
                 let wasted = groups.iter().map(|g| g.wasted()).sum();
@@ -2144,11 +2144,11 @@ impl Rofiant {
             let files = group.files.iter().enumerate().map(|(i, file)| {
                 let (show, trash) = (file.clone(), file.clone());
                 div()
-                    .px(px(16.))
-                    .pb(px(8.))
+                    .pl(px(16.))
+                    // Lines the button's words up with the column above.
+                    .pr(px(2.))
                     .flex()
                     .items_center()
-                    .gap(px(8.))
                     .child(
                         div()
                             .flex_1()
@@ -2160,14 +2160,20 @@ impl Rofiant {
                     )
                     .child(
                         self.button(SharedString::from(format!("show-copy-{g}-{i}")), "Show", Kind::Ghost)
+                            .text_color(rgb(MUTED))
                             .on_click(cx.listener(move |_, _, _, cx| cx.reveal_path(&show))),
                     )
                     .child(
-                        self.button(SharedString::from(format!("trash-copy-{g}-{i}")), "Move to trash", Kind::Outline)
+                        self.button(SharedString::from(format!("trash-copy-{g}-{i}")), "Move to trash", Kind::Ghost)
                             .on_click(cx.listener(move |t, _, _, cx| t.trash_copy(trash.clone(), cx))),
                     )
             });
-            div().border_t_1().border_color(rgb(BORDER)).child(row(name, "", count)).children(files)
+            div()
+                .pb(px(10.))
+                .border_t_1()
+                .border_color(rgb(BORDER))
+                .child(row(name, "", count).pb(px(4.)))
+                .children(files)
         });
         card().child(row(title, detail, control)).children(list)
     }
@@ -3502,13 +3508,13 @@ mod tests {
         // Something to find on the Storage page.
         let stuff = storage::home().join("stuff");
         std::fs::create_dir_all(stuff.join("inside")).unwrap();
-        std::fs::write(stuff.join("inside/file"), vec![1; 2 << 20]).unwrap();
+        std::fs::write(stuff.join("inside/file.mp4"), vec![1; 2 << 20]).unwrap();
         click(cx, "Storage");
         click(cx, "item-0");
         assert!(app.read_with(cx, |t, _| t.folder == stuff && t.items.as_ref().is_some_and(|i| i.len() == 1)));
         click(cx, "folder-up");
         assert!(app.read_with(cx, |t, _| t.folder == storage::home()));
-        std::fs::write(stuff.join("copy"), vec![1; 2 << 20]).unwrap();
+        std::fs::write(stuff.join("copy.mp4"), vec![1; 2 << 20]).unwrap();
         let dupes = |cx: &mut VisualTestContext| {
             app.read_with(cx, |t, _| match &t.dupes {
                 Dupes::Found(groups) => groups.iter().map(|g| g.files.len()).collect::<Vec<_>>(),
@@ -3518,7 +3524,7 @@ mod tests {
         click(cx, "find-dupes");
         assert_eq!(dupes(cx), [2]);
         click(cx, "trash-copy-0-0");
-        assert!(dupes(cx).is_empty() && !stuff.join("copy").exists() && stuff.join("inside/file").exists());
+        assert!(dupes(cx).is_empty() && !stuff.join("copy.mp4").exists() && stuff.join("inside/file.mp4").exists());
         app.update(cx, |t, _| t.notice = None);
         click(cx, "scan");
         assert!(app.read_with(cx, |t, _| t.cleanup == Cleanup::Found && !t.cleaning.contains(&Leftover::Trash)));

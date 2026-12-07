@@ -311,7 +311,7 @@ pub fn duplicates(folder: &Path) -> Vec<Copies> {
             if m.is_dir() {
                 left.push(e.path());
             // One file in two places doesn't take up any more space.
-            } else if m.is_file() && m.len() >= 1 << 20 && seen.insert((m.dev(), m.ino())) {
+            } else if m.is_file() && m.len() >= 1 << 20 && is_own_kind(&e.path()) && seen.insert((m.dev(), m.ino())) {
                 sizes.entry(m.len()).or_default().push(e.path());
             }
         }
@@ -333,6 +333,14 @@ pub fn duplicates(folder: &Path) -> Vec<Copies> {
     found.iter_mut().for_each(|g| g.files.sort());
     found.sort_by_key(|g| Reverse(g.wasted()));
     found
+}
+
+/// Pictures, videos, music, documents and downloads. Programs may need every copy of anything else.
+fn is_own_kind(file: &Path) -> bool {
+    const KINDS: &str = " jpg jpeg png gif webp heic avif bmp tif tiff raw cr2 nef arw dng psd xcf kra \
+        mp4 mkv mov avi webm m4v wmv mp3 flac wav ogg opus m4a aac \
+        pdf doc docx odt xls xlsx ods ppt pptx odp epub zip 7z rar tar gz xz zst iso deb rpm appimage exe msi ";
+    file.extension().is_some_and(|x| KINDS.contains(&format!(" {} ", x.to_string_lossy().to_lowercase())))
 }
 
 fn beginning(file: &Path) -> io::Result<Vec<u8>> {
@@ -415,6 +423,7 @@ mod tests {
         put("a.mp4", 1);
         put("videos/b.mp4", 1);
         put("different-at-the-end.mp4", 2);
+        put("program.dat", 1);
         put(".hidden/c.mp4", 1);
         put("code/d.mp4", 1);
         fs::create_dir(path("code/.git")).unwrap();
