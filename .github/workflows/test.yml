@@ -1,0 +1,20 @@
+name: Test
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang cmake libclang-dev libfontconfig-dev libwayland-dev libxcb1-dev \
+            libxkbcommon-dev libxkbcommon-x11-dev pkg-config
+      - uses: actions/checkout@v7
+      - run: cargo test --locked
