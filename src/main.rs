@@ -2133,6 +2133,21 @@ impl Rofiant {
         }
         out = out.child(section("Apps that open at login")).child(list);
 
+        if !o.services.is_empty() {
+            out = out.child(section("Background services")).child(card().children(o.services.into_iter().enumerate().map(
+                |(i, service)| {
+                    let (name, detail, on) = (service.name, service.detail, service.on);
+                    let flip = switch(("service", i), on, on as u8 as f32, self.confirm.is_none()).on_click(cx.listener(
+                        move |t, _, _, cx| {
+                            let service = service.clone();
+                            t.work(move || optimize::set_service(&service, !on), cx)
+                        },
+                    ));
+                    row(name, detail, flip).when(i > 0, |d| d.border_t_1().border_color(rgb(BORDER)))
+                },
+            )));
+        }
+
         if !o.slow_starts.is_empty() {
             let title = if o.boot.is_empty() { "Startup".to_string() } else { format!("Startup took {}", o.boot) };
             out = out

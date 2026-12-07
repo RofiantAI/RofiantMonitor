@@ -6,6 +6,7 @@ pub struct State {
     pub modes: Vec<String>,
     pub mode: String,
     pub startup: Vec<Startup>,
+    pub services: Vec<Service>,
     pub battery: Option<Battery>,
     /// Whether the graphics card is kept at full speed. None if it can't be.
     pub gpu_fast: Option<bool>,
@@ -82,6 +83,7 @@ pub fn load() -> State {
         modes,
         mode,
         startup: startup_apps(),
+        services: services(),
         battery: battery(Path::new("/sys/class/power_supply")),
         gpu_fast: gpu_fast(&gpu_levels(Path::new("/sys/class/drm"))),
     }
@@ -415,6 +417,61 @@ pub fn set_gpu_fast(on: bool) -> Result<(), String> {
     as_admin(&format!("echo {} | tee {}", if on { "high" } else { "auto" }, files.join(" ")))
 }
 
+/// Something the system runs that not everyone needs.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Service {
+    pub name: &'static str,
+    pub detail: &'static str,
+    units: Vec<&'static str>,
+    pub on: bool,
+}
+
+const WAIT_ONLINE: &str = "NetworkManager-wait-online.service";
+const BLUETOOTH: &str = "bluetooth.service";
+const SERVICES: [(&str, &str, &[&str]); 6] = [
+    ("Bluetooth", "For wireless headphones, controllers, mice and keyboards", &[BLUETOOTH]),
+    ("Printing", "For printers", &["cups.service", "cups.socket", "cups.path", "cups-browsed.service"]),
+    ("Find nearby devices", "For printers, casting and sharing on your network", &["avahi-daemon.service", "avahi-daemon.socket"]),
+    ("Mobile internet", "For SIM cards and USB modems", &["ModemManager.service"]),
+    ("Docker", "For running containers", &["docker.service", "docker.socket"]),
+    ("Wait for internet at startup", "Only needed for things like network drives. Your PC may start faster without it.", &[WAIT_ONLINE]),
+];
+
+fn services() -> Vec<Service> {
+    let mut args = vec!["show", "-p", "Id,UnitFileState"];
+    args.extend(SERVICES.iter().flat_map(|s| s.2));
+    parse_services(&run("systemctl", &args).unwrap_or_default())
+}
+
+/// Leaves out what isn't installed.
+fn parse_services(text: &str) -> Vec<Service> {
+    let mut states = BTreeMap::new();
+    for unit in text.split("\n\n") {
+        let get = |key| unit.lines().find_map(|l| l.strip_prefix(key)?.strip_prefix('='));
+        if let (Some(id), Some(state @ ("enabled" | "disabled"))) = (get("Id"), get("UnitFileState")) {
+            states.insert(id, state == "enabled");
+        }
+    }
+    let known = SERVICES.iter().map(|&(name, detail, units)| {
+        let units: Vec<_> = units.iter().copied().filter(|u| states.contains_key(u)).collect();
+        let on = units.iter().any(|u| states[u]);
+        Service { name, detail, units, on }
+    });
+    known.filter(|s| !s.units.is_empty()).collect()
+}
+
+pub fn set_service(service: &Service, on: bool) -> Result<(), String> {
+    // Open connections have a colon in their name. One may be the mouse or keyboard in use.
+    let connected = || fs::read_dir("/sys/class/bluetooth").is_ok_and(|d| d.flatten().any(|e| e.file_name().to_string_lossy().contains(':')));
+    if !on && service.units.contains(&BLUETOOTH) && connected() {
+        return Err("A Bluetooth device is connected. Disconnect it first.".into());
+    }
+    let verb = if on { "enable" } else { "disable" };
+    // Starting this one now would only make the user wait.
+    let now = if service.units.contains(&WAIT_ONLINE) { "" } else { " --now" };
+    as_admin(&format!("systemctl {verb}{now} {}", service.units.join(" ")))
+}
+
 /// Keeps a power mode on until this is dropped. The mode from before then comes back by itself.
 #[allow(dead_code)] // Only kept to be dropped.
 pub struct Hold(Option<ChildStdin>);
@@ -674,6 +731,15 @@ mod tests {
         assert_eq!(read(), Some(true));
         put("card2", "manual\n");
         assert_eq!(read(), None, "overclocked");
+    }
+
+    #[test]
+    fn reads_services() {
+        let text = "Id=bluetooth.service\nUnitFileState=\n\nUnitFileState=disabled\nId=cups.service\n\nId=cups.socket\nUnitFileState=enabled\n\nId=docker.service\nUnitFileState=disabled\n";
+        let found = parse_services(text);
+        assert_eq!(found.iter().map(|s| (s.name, s.on)).collect::<Vec<_>>(), [("Printing", true), ("Docker", false)]);
+        assert_eq!(found[0].units, ["cups.service", "cups.socket"]);
+        assert!(set_service(&found[0], false).unwrap_err().ends_with("'systemctl disable --now cups.service cups.socket'"));
     }
 
     #[test]
