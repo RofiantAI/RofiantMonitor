@@ -649,13 +649,21 @@ impl Rofiant {
                 t.busy = false;
                 t.opt = Some(state);
                 if let Err(e) = result {
-                    t.notice = Some(e.into());
+                    t.fail(e, cx);
                 }
                 cx.notify();
             });
         })
         .detach();
         cx.notify();
+    }
+
+    /// Says what went wrong, and copies the command if there's one to run by hand.
+    fn fail(&mut self, error: String, cx: &mut Context<Self>) {
+        if let Some((_, command)) = error.split_once(optimize::NO_POPUP) {
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string(command.into()));
+        }
+        self.notice = Some(error.into());
     }
 
     /// Like `work`, for the Storage page.
@@ -698,7 +706,7 @@ impl Rofiant {
                 }
                 t.storage = Some(state);
                 if let Err(e) = result {
-                    t.notice = Some(e.into());
+                    t.fail(e, cx);
                 }
                 cx.notify();
             });
@@ -2042,11 +2050,8 @@ impl Rofiant {
                 let lost = if ignored { "Ignored".into() } else { format!("-{} points", c.points()) };
                 d.child(note(lost, if ignored { MUTED } else { HOT }))
                     .children(c.command.filter(|_| !ignored).map(|command| {
-                        self.button(("fix", i), "Copy fix", Kind::Outline).on_click(cx.listener(move |t, _, _, cx| {
-                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(command.into()));
-                            t.notice = Some(format!("Copied. Paste this in a terminal: {command}").into());
-                            cx.notify();
-                        }))
+                        self.button(("fix", i), "Fix", Kind::Outline)
+                            .on_click(cx.listener(move |t, _, _, cx| t.work(move || optimize::as_admin(command), cx)))
                     }))
                     .child(ignore)
             });
@@ -3740,6 +3745,18 @@ mod tests {
         });
         let score = |cx: &mut VisualTestContext| app.read_with(cx, |t, _| optimize::score(&t.problems()).0);
         assert_eq!(score(cx), 90);
+        app.update(cx, |t, cx| {
+            t.opt.as_mut().unwrap().checks[0].command = Some("true");
+            cx.notify();
+        });
+        click(cx, "fix-0");
+        assert!(app.update(cx, |t, _| t.notice.take()).is_some_and(|n| n.starts_with(optimize::NO_POPUP)));
+        assert_eq!(cx.read_from_clipboard().and_then(|c| c.text()).as_deref(), Some("sudo sh -c 'true'"));
+        app.update(cx, |t, cx| {
+            let bad = optimize::Check { name: "Restart", good: false, detail: String::new(), command: None };
+            t.opt.as_mut().unwrap().checks = vec![bad];
+            cx.notify();
+        });
         click(cx, "ignore-0");
         assert_eq!(score(cx), 100);
         assert_eq!(settings::load().ignored, "Restart");

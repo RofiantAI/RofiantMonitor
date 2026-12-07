@@ -1,5 +1,5 @@
 //! What's using disk space, and what's safe to clear.
-use crate::optimize::{run, xdg};
+use crate::optimize::{as_admin, run, xdg};
 use std::{
     cmp::Reverse,
     collections::{HashMap, HashSet},
@@ -134,20 +134,8 @@ pub fn clean(what: &[Leftover]) -> Result<(), String> {
 
 /// Runs every command, even after one fails.
 fn script(commands: &[&str]) -> String {
-    let each: String = commands.iter().map(|c| format!("{c} || failed=1\n")).collect();
-    format!("failed=0\n{each}exit $failed\n")
-}
-
-fn as_admin(script: &str) -> Result<(), String> {
-    let done = Command::new("pkexec")
-        .args(["/bin/sh", "-c", script])
-        .output()
-        .map_err(|_| "Clearing system files needs pkexec. Install polkit.")?;
-    match done.status.code() {
-        Some(0) => Ok(()),
-        Some(126 | 127) => Err("Without your password, the system files were left alone.".into()),
-        _ => Err(format!("Couldn't clear some system files: {}", String::from_utf8_lossy(&done.stderr).trim())),
-    }
+    let each: String = commands.iter().map(|c| format!("{c} || failed=1; ")).collect();
+    format!("failed=0; {each}exit $failed")
 }
 
 pub fn home() -> PathBuf {

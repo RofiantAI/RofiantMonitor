@@ -18,7 +18,7 @@ pub struct Check {
     pub name: &'static str,
     pub good: bool,
     pub detail: String,
-    /// A command that fixes it.
+    /// A command that fixes it, for an administrator.
     pub command: Option<&'static str>,
 }
 
@@ -93,6 +93,29 @@ pub fn run(cmd: &str, args: &[&str]) -> Result<String, String> {
     }
 }
 
+/// Comes before the command in an error, so that it can be copied.
+pub const NO_POPUP: &str = "Your PC couldn't ask for your password. Paste this copied command in a terminal: ";
+
+/// Asks for the user's password in a popup, then runs a shell script.
+pub fn as_admin(script: &str) -> Result<(), String> {
+    if cfg!(test) {
+        // Tests must not change the developer's own system.
+        return Err(by_hand(script));
+    }
+    let Ok(done) = Command::new("pkexec").args(["/bin/sh", "-c", script]).output() else { return Err(by_hand(script)) };
+    match done.status.code() {
+        Some(0) => Ok(()),
+        Some(126) => Err("Nothing on your system changed, because you didn't enter your password.".into()),
+        // Often because a window manager has no password popup.
+        Some(127) => Err(by_hand(script)),
+        _ => Err(format!("That didn't work: {}", String::from_utf8_lossy(&done.stderr).trim())),
+    }
+}
+
+fn by_hand(script: &str) -> String {
+    format!("{NO_POPUP}sudo sh -c '{}'", script.replace('\'', r"'\''"))
+}
+
 fn parse_modes(list: &str) -> (Vec<String>, String) {
     let (mut modes, mut active) = (Vec::new(), String::new());
     for line in list.lines() {
@@ -124,7 +147,7 @@ fn checkup(mode: &str) -> Vec<Check> {
             "SSD upkeep",
             trimmed,
             if trimmed { "Your SSD is tidied automatically." } else { "Without regular tidying, SSDs can slow down over time." },
-            Some("sudo systemctl enable --now fstrim.timer"),
+            Some("systemctl enable --now fstrim.timer"),
         );
     }
     if let Some(full) = gpu_fully_visible(Path::new("/sys/class/drm")) {
@@ -142,12 +165,12 @@ fn checkup(mode: &str) -> Vec<Check> {
             Limit::Boost => (
                 false,
                 "Boost is off, so your processor can't reach its top speed.",
-                Some("echo 1 | sudo tee /sys/devices/system/cpu/cpufreq/boost"),
+                Some("echo 1 | tee /sys/devices/system/cpu/cpufreq/boost"),
             ),
             Limit::Turbo => (
                 false,
                 "Turbo is off, so your processor can't reach its top speed.",
-                Some("echo 0 | sudo tee /sys/devices/system/cpu/intel_pstate/no_turbo"),
+                Some("echo 0 | tee /sys/devices/system/cpu/intel_pstate/no_turbo"),
             ),
             Limit::Capped => (false, "A power setting or app is holding it below its top speed.", None),
         };
@@ -187,7 +210,7 @@ fn checkup(mode: &str) -> Vec<Check> {
             "Windows games",
             good,
             if good { "Your PC gives them enough room to run." } else { "A low system limit can make some of them crash." },
-            Some("echo vm.max_map_count=1048576 | sudo tee /etc/sysctl.d/99-rofiant.conf && sudo sysctl -p /etc/sysctl.d/99-rofiant.conf"),
+            Some("echo vm.max_map_count=1048576 | tee /etc/sysctl.d/99-rofiant.conf && sysctl -p /etc/sysctl.d/99-rofiant.conf"),
         );
     }
     let swap = fs::read_to_string("/proc/swaps").is_ok_and(|t| t.lines().count() > 1);
@@ -608,6 +631,13 @@ mod tests {
         assert!(parse("OnlyShowIn=KDE;\n", "Plasma:KDE").is_some());
         assert!(parse("NotShowIn=GNOME;\n", "GNOME").is_none());
         assert!(parse("TryExec=missing-rofiant-test-executable\n", "KDE").is_none());
+    }
+
+    #[test]
+    fn writes_commands_for_a_terminal() {
+        let error = by_hand("echo 'it works'");
+        let command = error.strip_prefix(NO_POPUP).unwrap().strip_prefix("sudo ").unwrap();
+        assert_eq!(run("sh", &["-c", command]).unwrap(), "it works\n");
     }
 
     #[test]
