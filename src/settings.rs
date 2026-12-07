@@ -52,8 +52,19 @@ settings! {
     save_on_battery: bool = false,
     // Programs to pause while a game is open, separated by commas.
     pause_apps: String = String::new(),
+    // Programs the user says are games, separated by commas.
+    games: String = String::new(),
     // Names of checks that don't count, separated by commas.
     ignored: String = String::new(),
+}
+
+/// Adds a name to a list separated by commas, or takes it out if it's there.
+pub fn toggle(list: &mut String, name: &str) {
+    let mut names: Vec<&str> = list.split(',').filter(|n| !n.is_empty() && *n != name).collect();
+    if !list.split(',').any(|n| n == name) {
+        names.push(name);
+    }
+    *list = names.join(",");
 }
 
 fn path() -> Option<PathBuf> {
@@ -95,6 +106,12 @@ mod tests {
     fn settings_round_trip() {
         let s = Settings { sidebar_open: false, fahrenheit: true, overview_apps: 10, ignored: "Restart,Swap space".into(), ..Default::default() };
         assert_eq!(parse(&format(&s)), s);
+        let mut list = String::new();
+        toggle(&mut list, "a");
+        toggle(&mut list, "b");
+        assert_eq!(list, "a,b");
+        toggle(&mut list, "a");
+        assert_eq!(list, "b");
         assert_eq!(parse("junk\nfahrenheit=maybe\nsize=-1\n"), Settings::default());
     }
 }

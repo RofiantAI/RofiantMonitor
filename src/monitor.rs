@@ -239,24 +239,24 @@ fn by_app(procs: &[Proc]) -> Vec<AppUse> {
     map.into_iter().map(|(n, a)| AppUse { name: n.to_string(), ..a }).collect()
 }
 
-/// Whether a game is open: anything started from Steam, or a Windows program.
-// shortcut: misses Linux games from outside Steam, such as Minecraft.
-pub fn game_running(procs: &[Proc]) -> bool {
-    procs.iter().any(is_game)
+/// Whether a game is open: anything started from Steam, a Windows program, or one of the user's own list.
+pub fn game_running(procs: &[Proc], games: &str) -> bool {
+    procs.iter().any(|p| is_game(p, games))
 }
 
-fn is_game(p: &Proc) -> bool {
+fn is_game(p: &Proc, games: &str) -> bool {
     p.mine
-        && (p.name.starts_with("wineserver")
+        && (games.split(',').any(|g| g == p.name)
+            || p.name.starts_with("wineserver")
             || p.name == "reaper" && fs::read_to_string(format!("/proc/{}/cmdline", p.pid)).is_ok_and(|c| c.contains("SteamLaunch")))
 }
 
 /// The user's programs that can be paused during a game without freezing the game, the desktop or Rofiant.
-pub fn pausable(procs: &[Proc]) -> Vec<&Proc> {
+pub fn pausable<'a>(procs: &'a [Proc], games: &str) -> Vec<&'a Proc> {
     const PLAY: [&str; 9] = ["steam", "steamwebhelper", "reaper", "gamescope", "lutris", "heroic", "bottles", "obs", "easyeffects"];
     let by_pid: HashMap<Pid, &Proc> = procs.iter().map(|p| (p.pid, p)).collect();
     let mut needed = HashSet::new();
-    for pid in procs.iter().filter(|p| is_game(p)).map(|p| p.pid).chain([Pid::from_u32(std::process::id())]) {
+    for pid in procs.iter().filter(|p| is_game(p, games)).map(|p| p.pid).chain([Pid::from_u32(std::process::id())]) {
         let mut up = by_pid.get(&pid);
         while let Some(p) = up.filter(|p| needed.insert(p.pid)) {
             up = p.parent.and_then(|id| by_pid.get(&id));
@@ -277,10 +277,10 @@ pub struct Freeze {
 }
 
 impl Freeze {
-    pub fn new(procs: &[Proc], names: &[&str]) -> Self {
+    pub fn new(procs: &[Proc], names: &[&str], games: &str) -> Self {
         // Anything the user paused already stays paused afterwards.
         let mut chosen: Vec<Proc> =
-            pausable(procs).into_iter().filter(|p| !p.paused && names.contains(&p.name.as_str())).cloned().collect();
+            pausable(procs, games).into_iter().filter(|p| !p.paused && names.contains(&p.name.as_str())).cloned().collect();
         if chosen.is_empty() {
             return Self { procs: chosen, _guard: None };
         }
@@ -781,12 +781,12 @@ mod tests {
             let stat = fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
             stat.rsplit_once(") ").unwrap().1.chars().next().unwrap()
         };
-        let freeze = Freeze::new(std::slice::from_ref(&sleep), &["sleep"]);
+        let freeze = Freeze::new(std::slice::from_ref(&sleep), &["sleep"], "");
         assert_eq!(state(), 'T');
         drop(freeze);
         assert_eq!(state(), 'S');
         // As if Rofiant had crashed.
-        let mut freeze = Freeze::new(std::slice::from_ref(&sleep), &["sleep"]);
+        let mut freeze = Freeze::new(std::slice::from_ref(&sleep), &["sleep"], "");
         assert_eq!(state(), 'T');
         freeze.procs.clear();
         drop(freeze);
@@ -797,7 +797,11 @@ mod tests {
         let p = |pid, parent, name: &str| Proc { pid: Pid::from_u32(pid), parent: Some(Pid::from_u32(parent)), name: name.into(), ..sleep.clone() };
         // A launcher nobody's heard of, with a game open in it.
         let procs = [p(5, 1, "launcher"), p(6, 5, "wineserver64"), p(7, 1, "firefox"), p(8, 1, "mango"), p(9, 1, "steam"), p(std::process::id(), 10, "me"), p(10, 1, "kitty")];
-        assert_eq!(pausable(&procs).iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["firefox"]);
+        let names = |games| pausable(&procs, games).iter().map(|p| p.name.as_str()).collect::<Vec<_>>();
+        assert_eq!(names(""), ["firefox"]);
+        assert!(names("java,firefox").is_empty(), "the user says it's a game");
+        assert!(!game_running(&procs[2..], ""));
+        assert!(game_running(&procs[2..], "java,firefox"));
     }
 
     #[test]

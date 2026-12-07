@@ -484,7 +484,7 @@ impl Rofiant {
         }
         let s = &self.settings;
         let on_battery = gpu::on_battery(std::path::Path::new("/sys"));
-        let playing = s.game_mode && monitor::game_running(&self.procs);
+        let playing = s.game_mode && monitor::game_running(&self.procs, &s.games);
         let wanted = auto_mode(s, playing, on_battery).filter(|mode| self.has_mode(mode));
         if self.hold.as_ref().map(|h| h.0) != wanted {
             // Lets go of the old one first.
@@ -497,16 +497,16 @@ impl Rofiant {
     fn auto_pause(&mut self) {
         let names: Vec<&str> = self.settings.pause_apps.split(',').filter(|n| !n.is_empty()).collect();
         // Tests must not pause the developer's own apps.
-        if cfg!(test) || names.is_empty() || !monitor::game_running(&self.procs) {
+        if cfg!(test) || names.is_empty() || !monitor::game_running(&self.procs, &self.settings.games) {
             self.freeze = None;
         } else if self.freeze.is_none() {
-            self.freeze = Some(monitor::Freeze::new(&self.procs, &names));
+            self.freeze = Some(monitor::Freeze::new(&self.procs, &names, &self.settings.games));
         }
     }
 
     fn pause_card(&self, cx: &mut Context<Self>) -> Div {
         let chosen: Vec<&str> = self.settings.pause_apps.split(',').filter(|n| !n.is_empty()).collect();
-        let running = monitor::pausable(&self.procs).into_iter().map(|p| p.name.as_str());
+        let running = monitor::pausable(&self.procs, &self.settings.games).into_iter().map(|p| p.name.as_str());
         // Background helpers would only be confusing here.
         let apps = running.filter(|n| self.installed.contains_key(&n.to_lowercase()) && !n.contains(','));
         let names: std::collections::HashSet<&str> = apps.chain(chosen.iter().copied()).collect();
@@ -517,17 +517,7 @@ impl Rofiant {
             let flip = switch(("pause-app", i), on, on as u8 as f32, self.confirm.is_none())
                 .debug_selector(move || format!("pause-app-{i}"))
                 .on_click(cx.listener(move |t, _, _, cx| {
-                    t.change(
-                        |s| {
-                            let mut names: Vec<&str> =
-                                s.pause_apps.split(',').filter(|n| !n.is_empty() && *n != program).collect();
-                            if !on {
-                                names.push(&program);
-                            }
-                            s.pause_apps = names.join(",");
-                        },
-                        cx,
-                    );
+                    t.change(|s| settings::toggle(&mut s.pause_apps, &program), cx);
                     // Starts over with the new choice.
                     t.freeze = None;
                     t.auto_pause();
@@ -1707,6 +1697,19 @@ impl Rofiant {
                 cx.notify();
             }))
         });
+        let picked = self.shown.iter().find(|l| self.selected.as_ref() == Some(&l.pick()));
+        let game = picked.filter(|l| l.proc.mine && !l.proc.name.contains([',', '\n'])).map(|l| {
+            let name = l.proc.name.clone();
+            let on = self.settings.games.split(',').any(|n| n == name);
+            let label = if on { "Not a game" } else { "Mark as game" };
+            self.button("game", label, Kind::Outline).on_click(cx.listener(move |t, _, _, cx| {
+                t.change(|s| settings::toggle(&mut s.games, &name), cx);
+                // Starts over with the new choice.
+                t.freeze = None;
+                t.auto_power();
+                t.auto_pause();
+            }))
+        });
         let force = chosen.as_ref().is_some_and(|p| self.asked == Some((p.pid, p.start)));
 
         let head = |id: &'static str, sort: Sort| {
@@ -1784,6 +1787,7 @@ impl Rofiant {
                             },
                         )))
                     })
+                    .children(game)
                     .children(pause)
                     .child({
                         let b = self.button(
@@ -2035,17 +2039,7 @@ impl Rofiant {
                 let name = c.name;
                 let label = if ignored { "Count it" } else { "Ignore" };
                 let ignore = self.button(("ignore", i), label, Kind::Ghost).on_click(cx.listener(move |t, _, _, cx| {
-                    t.change(
-                        |s| {
-                            let mut names: Vec<&str> =
-                                s.ignored.split(',').filter(|n| !n.is_empty() && *n != name).collect();
-                            if !ignored {
-                                names.push(name);
-                            }
-                            s.ignored = names.join(",");
-                        },
-                        cx,
-                    )
+                    t.change(|s| settings::toggle(&mut s.ignored, name), cx)
                 }));
                 let lost = if ignored { "Ignored".into() } else { format!("-{} points", c.points()) };
                 d.child(note(lost, if ignored { MUTED } else { HOT }))
@@ -3673,6 +3667,10 @@ mod tests {
                 (state() == 'T') == paused
             })
         };
+        click(cx, "game");
+        assert_eq!(settings::load().games, "sleep");
+        click(cx, "game");
+        assert_eq!(settings::load().games, "");
         click(cx, "pause");
         assert!(becomes_paused(true));
         wait(cx, 1);
