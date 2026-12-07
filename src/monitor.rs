@@ -1,4 +1,4 @@
-use std::{collections::HashMap, fs, os::{fd::{AsRawFd, FromRawFd, OwnedFd}, unix::fs::MetadataExt}, path::Path, sync::Mutex, time::Instant};
+use std::{collections::{HashMap, HashSet}, fs, os::{fd::{AsRawFd, FromRawFd, OwnedFd}, unix::fs::MetadataExt}, path::Path, process::{ChildStdin, Command, Stdio}, sync::Mutex, time::Instant};
 use sysinfo::{Components, Pid, ProcessRefreshKind, ProcessStatus, ProcessesToUpdate, System, UpdateKind};
 
 pub const WINDOW: usize = 60;
@@ -242,10 +242,70 @@ fn by_app(procs: &[Proc]) -> Vec<AppUse> {
 /// Whether a game is open: anything started from Steam, or a Windows program.
 // shortcut: misses Linux games from outside Steam, such as Minecraft.
 pub fn game_running(procs: &[Proc]) -> bool {
-    procs.iter().filter(|p| p.mine).any(|p| {
-        p.name.starts_with("wineserver")
-            || p.name == "reaper" && fs::read_to_string(format!("/proc/{}/cmdline", p.pid)).is_ok_and(|c| c.contains("SteamLaunch"))
-    })
+    procs.iter().any(is_game)
+}
+
+fn is_game(p: &Proc) -> bool {
+    p.mine
+        && (p.name.starts_with("wineserver")
+            || p.name == "reaper" && fs::read_to_string(format!("/proc/{}/cmdline", p.pid)).is_ok_and(|c| c.contains("SteamLaunch")))
+}
+
+/// The user's programs that can be paused during a game without freezing the game, the desktop or Rofiant.
+pub fn pausable(procs: &[Proc]) -> Vec<&Proc> {
+    const PLAY: [&str; 9] = ["steam", "steamwebhelper", "reaper", "gamescope", "lutris", "heroic", "bottles", "obs", "easyeffects"];
+    let by_pid: HashMap<Pid, &Proc> = procs.iter().map(|p| (p.pid, p)).collect();
+    let mut needed = HashSet::new();
+    for pid in procs.iter().filter(|p| is_game(p)).map(|p| p.pid).chain([Pid::from_u32(std::process::id())]) {
+        let mut up = by_pid.get(&pid);
+        while let Some(p) = up.filter(|p| needed.insert(p.pid)) {
+            up = p.parent.and_then(|id| by_pid.get(&id));
+        }
+    }
+    let needed: HashSet<&str> = needed.iter().map(|pid| by_pid[pid].name.as_str()).collect();
+    procs
+        .iter()
+        .filter(|p| p.mine && check_session(p).is_ok() && !needed.contains(p.name.as_str()))
+        .filter(|p| !PLAY.contains(&p.name.to_lowercase().as_str()))
+        .collect()
+}
+
+/// Keeps programs paused until this is dropped.
+pub struct Freeze {
+    procs: Vec<Proc>,
+    _guard: Option<ChildStdin>,
+}
+
+impl Freeze {
+    pub fn new(procs: &[Proc], names: &[&str]) -> Self {
+        // Anything the user paused already stays paused afterwards.
+        let mut chosen: Vec<Proc> =
+            pausable(procs).into_iter().filter(|p| !p.paused && names.contains(&p.name.as_str())).cloned().collect();
+        if chosen.is_empty() {
+            return Self { procs: chosen, _guard: None };
+        }
+        // `cat` runs until its input closes, so these wake up even if Rofiant crashes.
+        let child = Command::new("/bin/sh")
+            .args(["-c", "trap '' INT TERM HUP; cat >/dev/null; kill -CONT \"$@\" 2>/dev/null", "rofiant-wake"])
+            .args(chosen.iter().map(|p| p.pid.to_string()))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+        let Ok(mut child) = child else { return Self { procs: Vec::new(), _guard: None } };
+        let guard = child.stdin.take();
+        std::thread::spawn(move || child.wait());
+        chosen.retain(|p| signal(p, &[libc::SIGSTOP]).is_ok());
+        Self { procs: chosen, _guard: guard }
+    }
+}
+
+impl Drop for Freeze {
+    fn drop(&mut self) {
+        for p in &self.procs {
+            let _ = signal(p, &[libc::SIGCONT]);
+        }
+    }
 }
 
 /// The apps taking the biggest share of processor and memory together.
@@ -271,10 +331,10 @@ fn process_start(pid: Pid) -> std::io::Result<u64> {
 }
 
 /// Stopping any of these would freeze the desktop or log the user out.
-const SESSION: [&str; 22] = [
+const SESSION: [&str; 23] = [
     "systemd", "dbus-broker", "dbus-broker-launch", "dbus-daemon", "mango", "kwin_wayland", "kwin_x11",
     "gnome-shell", "plasmashell", "hyprland", "sway", "niri", "river", "labwc", "xwayland",
-    "xwayland-satellite", "xorg", "pipewire", "wireplumber", "xdg-desktop-portal", "waybar", "quickshell",
+    "xwayland-satellite", "xorg", "pipewire", "wireplumber", "xdg-desktop-portal", "waybar", "quickshell", "noctalia",
 ];
 
 fn check_session(target: &Proc) -> Result<(), String> {
@@ -707,6 +767,37 @@ mod tests {
         let t = "some avg10=0.00 avg60=0.16 avg300=0.79 total=314734022\nfull avg10=0.00 total=7\n";
         assert_eq!(pressure_total(t), Some(314734022));
         assert_eq!(pressure_total(""), None);
+    }
+
+    #[test]
+    fn pauses_apps_during_a_game() {
+        let mut child = std::process::Command::new("sleep").arg("60").spawn().unwrap();
+        let pid = Pid::from_u32(child.id());
+        let sleep = Proc {
+            pid, start: process_start(pid).unwrap(), name: "sleep".into(), cpu: 0., mem: 0, io: 0, mine: true, paused: false, parent: None,
+        };
+        let state = || {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            let stat = fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+            stat.rsplit_once(") ").unwrap().1.chars().next().unwrap()
+        };
+        let freeze = Freeze::new(std::slice::from_ref(&sleep), &["sleep"]);
+        assert_eq!(state(), 'T');
+        drop(freeze);
+        assert_eq!(state(), 'S');
+        // As if Rofiant had crashed.
+        let mut freeze = Freeze::new(std::slice::from_ref(&sleep), &["sleep"]);
+        assert_eq!(state(), 'T');
+        freeze.procs.clear();
+        drop(freeze);
+        assert_eq!(state(), 'S');
+        child.kill().unwrap();
+        child.wait().unwrap();
+
+        let p = |pid, parent, name: &str| Proc { pid: Pid::from_u32(pid), parent: Some(Pid::from_u32(parent)), name: name.into(), ..sleep.clone() };
+        // A launcher nobody's heard of, with a game open in it.
+        let procs = [p(5, 1, "launcher"), p(6, 5, "wineserver64"), p(7, 1, "firefox"), p(8, 1, "mango"), p(9, 1, "steam"), p(std::process::id(), 10, "me"), p(10, 1, "kitty")];
+        assert_eq!(pausable(&procs).iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["firefox"]);
     }
 
     #[test]

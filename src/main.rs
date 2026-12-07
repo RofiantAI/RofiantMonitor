@@ -337,6 +337,8 @@ struct Rofiant {
     last_desktop: Option<Instant>,
     /// The power mode that's on for now, because of a game or the battery.
     hold: Option<(&'static str, optimize::Hold)>,
+    /// What's paused for the game that's open.
+    freeze: Option<monitor::Freeze>,
     storage: Option<storage::State>,
     /// The folder being looked through, and what's in it once that's known.
     folder: PathBuf,
@@ -422,6 +424,7 @@ impl Rofiant {
             alert: None,
             last_desktop: None,
             hold: None,
+            freeze: None,
             storage: None,
             folder: storage::home(),
             items: None,
@@ -458,6 +461,7 @@ impl Rofiant {
         }
         self.procs = procs;
         self.auto_power();
+        self.auto_pause();
         // Counts down in the background too: on a tiled desktop it's often in view but not in use.
         self.alert = self.alert.take().filter(|a| a.1 > 1).map(|(text, left)| (text, left - 1));
         self.spot(cx);
@@ -487,6 +491,51 @@ impl Rofiant {
             self.hold = None;
             self.hold = wanted.and_then(|mode| Some((mode, optimize::Hold::new(mode)?)));
         }
+    }
+
+    /// Pauses the chosen apps when a game opens, and wakes them when it closes.
+    fn auto_pause(&mut self) {
+        let names: Vec<&str> = self.settings.pause_apps.split(',').filter(|n| !n.is_empty()).collect();
+        // Tests must not pause the developer's own apps.
+        if cfg!(test) || names.is_empty() || !monitor::game_running(&self.procs) {
+            self.freeze = None;
+        } else if self.freeze.is_none() {
+            self.freeze = Some(monitor::Freeze::new(&self.procs, &names));
+        }
+    }
+
+    fn pause_card(&self, cx: &mut Context<Self>) -> Div {
+        let chosen: Vec<&str> = self.settings.pause_apps.split(',').filter(|n| !n.is_empty()).collect();
+        let running = monitor::pausable(&self.procs).into_iter().map(|p| p.name.as_str());
+        // Background helpers would only be confusing here.
+        let apps = running.filter(|n| self.installed.contains_key(&n.to_lowercase()) && !n.contains(','));
+        let names: std::collections::HashSet<&str> = apps.chain(chosen.iter().copied()).collect();
+        let mut apps: Vec<(String, String)> = names.into_iter().map(|n| (self.app_name(n), n.to_string())).collect();
+        apps.sort_by_cached_key(|(name, program)| (name.to_lowercase(), program.clone()));
+        let rows = apps.into_iter().enumerate().map(|(i, (name, program))| {
+            let on = chosen.contains(&program.as_str());
+            let flip = switch(("pause-app", i), on, on as u8 as f32, self.confirm.is_none())
+                .debug_selector(move || format!("pause-app-{i}"))
+                .on_click(cx.listener(move |t, _, _, cx| {
+                    t.change(
+                        |s| {
+                            let mut names: Vec<&str> =
+                                s.pause_apps.split(',').filter(|n| !n.is_empty() && *n != program).collect();
+                            if !on {
+                                names.push(&program);
+                            }
+                            s.pause_apps = names.join(",");
+                        },
+                        cx,
+                    );
+                    // Starts over with the new choice.
+                    t.freeze = None;
+                    t.auto_pause();
+                }));
+            row(name, "", flip).border_t_1().border_color(rgb(BORDER))
+        });
+        let detail = "They freeze when a game opens and wake when you close it. Calls and music in them stop too.";
+        card().child(row("Pick apps you don't need while playing", detail, div())).children(rows)
     }
 
     fn has_mode(&self, mode: &str) -> bool {
@@ -2040,6 +2089,8 @@ impl Rofiant {
                     }),
             );
         }
+
+        out = out.child(section("Pause while gaming")).child(self.pause_card(cx));
 
         if let Some(battery) = o.battery {
             out = out.child(section("Laptop")).child(self.battery_card(battery, cx));
@@ -3700,6 +3751,16 @@ mod tests {
             opt.modes = vec!["power-saver".into(), "performance".into()];
             cx.notify();
         });
+        let procs = app.update(cx, |t, cx| {
+            t.settings.pause_apps = "aaa,bbb".into();
+            cx.notify();
+            std::mem::take(&mut t.procs)
+        });
+        click(cx, "pause-app-0");
+        assert_eq!(settings::load().pause_apps, "bbb");
+        click(cx, "pause-app-0");
+        assert_eq!(settings::load().pause_apps, "");
+        app.update(cx, |t, _| t.procs = procs);
         click(cx, "save-on-battery");
         click(cx, "game-mode-battery");
         assert!(app.read_with(cx, |t, _| t.settings.save_on_battery && t.settings.game_mode_on_battery));

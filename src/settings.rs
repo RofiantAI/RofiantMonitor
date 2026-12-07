@@ -50,6 +50,8 @@ settings! {
     game_mode: bool = true,
     game_mode_on_battery: bool = false,
     save_on_battery: bool = false,
+    // Programs to pause while a game is open, separated by commas.
+    pause_apps: String = String::new(),
     // Names of checks that don't count, separated by commas.
     ignored: String = String::new(),
 }
