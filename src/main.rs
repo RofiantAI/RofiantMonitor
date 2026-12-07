@@ -113,6 +113,7 @@ impl AssetSource for Icons {
             "file" => r#"<path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/>"#,
             "settings" => r#"<path d="M21 4h-7M10 4H3M21 12h-9M8 12H3M21 20h-5M12 20H3M14 2v4M8 10v4M16 18v4"/>"#,
             "about" => r#"<circle cx="12" cy="12" r="10"/><path d="M12 16v-4M12 8h.01"/>"#,
+            "trash" => r#"<path d="M3 6h18M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2M10 11v6M14 11v6"/>"#,
             "sidebar" => r#"<rect width="18" height="18" x="3" y="3" rx="2"/><path d="M9 3v18"/>"#,
             "closed" => r#"<path d="m9 18 6-6-6-6"/>"#,
             "open" => r#"<path d="m6 9 6 6 6-6"/>"#,
@@ -1932,7 +1933,11 @@ impl Rofiant {
                     .justify_between()
                     .child(section(heading))
                     .child(
-                        self.button("clear-history", "Clear", Kind::Outline)
+                        self.button("clear-history", "", Kind::Outline)
+                            .w(px(34.))
+                            .px_0()
+                            .tooltip(tip("Clear history"))
+                            .child(icon("trash", 16., FG))
                             .on_click(cx.listener(|t, _, window, cx| t.ask(Confirm::History, window, cx))),
                     ),
             )
