@@ -378,9 +378,35 @@ pub fn trash_copy(file: &Path, others: &[PathBuf]) -> Result<(), String> {
     }
     if cfg!(test) {
         // Tests only have files of their own here, which don't belong in the developer's trash.
-        return fs::remove_file(file).map_err(|e| e.to_string());
+        return fs::rename(file, file.with_extension("trashed")).map_err(|e| e.to_string());
     }
     run("gio", &["trash", "--", &file.to_string_lossy()]).map(drop).map_err(|e| format!("Couldn't move it to the trash: {e}"))
+}
+
+/// Puts a file back where it was before it went to the trash.
+pub fn restore(file: &Path) -> Result<(), String> {
+    if fs::symlink_metadata(file).is_ok() {
+        return Err("There's already a file with that name in its old place.".into());
+    }
+    if cfg!(test) {
+        return fs::rename(file.with_extension("trashed"), file).map_err(|e| e.to_string());
+    }
+    let failed = |e| format!("Couldn't put it back: {e}");
+    let list = run("gio", &["trash", "--list"]).map_err(failed)?;
+    // Older files from the same place may be in there too.
+    let newest = in_trash(&list, file)
+        .max_by_key(|uri| run("gio", &["info", "-a", "trash::deletion-date", uri]).map(|s| date(&s).to_string()).ok())
+        .ok_or("It isn't in the trash anymore.")?;
+    run("gio", &["trash", "--restore", newest]).map(drop).map_err(failed)
+}
+
+/// The trash's own addresses for files that came from this place.
+fn in_trash<'a>(list: &'a str, file: &'a Path) -> impl Iterator<Item = &'a str> {
+    list.lines().filter_map(|l| l.split_once('\t')).filter(move |(_, from)| Path::new(from) == file).map(|(uri, _)| uri)
+}
+
+fn date(info: &str) -> &str {
+    info.lines().find_map(|l| l.trim().strip_prefix("trash::deletion-date: ")).unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -441,6 +467,18 @@ mod tests {
         put("videos/b.mp4", 1);
         assert_eq!(trash_copy(&path("a.mp4"), &others), Ok(()));
         assert!(!path("a.mp4").exists() && path("videos/b.mp4").exists());
+        assert_eq!(restore(&path("a.mp4")), Ok(()));
+        assert!(path("a.mp4").exists());
+        assert!(restore(&path("a.mp4")).is_err(), "never replaces a file");
+    }
+
+    #[test]
+    fn finds_files_in_the_trash() {
+        let list = "trash:///a%20b.mp4\t/home/me/a b.mp4\ntrash:///c.mp4\t/home/me/c.mp4\ntrash:///a%20b.2.mp4\t/home/me/a b.mp4\n";
+        let found: Vec<_> = in_trash(list, Path::new("/home/me/a b.mp4")).collect();
+        assert_eq!(found, ["trash:///a%20b.mp4", "trash:///a%20b.2.mp4"]);
+        let info = "uri: trash:///c.mp4\nattributes:\n  trash::deletion-date: 2026-12-06T20:28:43\n";
+        assert_eq!(date(info), "2026-12-06T20:28:43");
     }
 
     #[test]

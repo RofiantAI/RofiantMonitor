@@ -342,6 +342,8 @@ struct Rofiant {
     items: Option<Vec<storage::Item>>,
     big_files: Vec<storage::Item>,
     dupes: Dupes,
+    /// Files moved to the trash, latest last, with the copies each was listed with.
+    trashed: Vec<(PathBuf, storage::Copies)>,
     cleanup: Cleanup,
     /// What's switched on to be cleaned up.
     cleaning: Vec<Leftover>,
@@ -424,6 +426,7 @@ impl Rofiant {
             items: None,
             big_files: Vec::new(),
             dupes: Dupes::Ready,
+            trashed: Vec::new(),
             cleanup: Cleanup::Ready,
             cleaning: Vec::new(),
             motion: Motion {
@@ -677,6 +680,7 @@ impl Rofiant {
     fn trash_copy(&mut self, file: PathBuf, cx: &mut Context<Self>) {
         let Dupes::Found(groups) = &self.dupes else { return };
         let Some(group) = groups.iter().find(|g| g.files.contains(&file)) else { return };
+        let group = group.clone();
         let others: Vec<PathBuf> = group.files.iter().filter(|f| **f != file).cloned().collect();
         // One at a time, or two clicks could get rid of each other's last copy.
         if self.busy {
@@ -694,7 +698,36 @@ impl Rofiant {
                             groups.iter_mut().for_each(|g| g.files.retain(|f| *f != file));
                             groups.retain(|g| g.files.len() > 1);
                         }
+                        t.trashed.push((file, group));
                         t.notice = Some("Moved to the trash.".into());
+                    }
+                    Err(e) => t.notice = Some(e.into()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn undo_trash(&mut self, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        let Some((file, group)) = self.trashed.pop() else { return };
+        self.busy = true;
+        cx.spawn(async move |this, cx| {
+            let done = cx.background_spawn(async move { storage::restore(&file) }).await;
+            let _ = this.update(cx, |t, cx| {
+                t.busy = false;
+                match done {
+                    Ok(()) => {
+                        if let Dupes::Found(groups) = &mut t.dupes {
+                            groups.retain(|g| !g.files.iter().any(|f| group.files.contains(f)));
+                            groups.push(group);
+                            groups.sort_by_key(|g| std::cmp::Reverse(g.wasted()));
+                        }
+                        t.notice = Some("Put back where it was.".into());
                     }
                     Err(e) => t.notice = Some(e.into()),
                 }
@@ -2228,7 +2261,15 @@ impl Rofiant {
                 .child(row(name, "", count).pb(px(4.)))
                 .children(files)
         });
-        card().child(row(title, detail, control)).children(list)
+        // Stays until it's used, since people may only notice the mistake later.
+        let undo = self.trashed.last().map(|(file, _)| {
+            let name = file.file_name().unwrap_or_default().to_string_lossy().into_owned();
+            let button = self.button("undo-trash", "Undo", Kind::Outline);
+            row(name, "Moved to the trash", button.on_click(cx.listener(|t, _, _, cx| t.undo_trash(cx))))
+                .border_t_1()
+                .border_color(rgb(BORDER))
+        });
+        card().child(row(title, detail, control)).children(undo).children(list)
     }
 
     fn storage_page(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -3602,6 +3643,9 @@ mod tests {
         assert_eq!(dupes(cx), [2]);
         click(cx, "trash-copy-0-0");
         assert!(dupes(cx).is_empty() && !stuff.join("copy.mp4").exists() && stuff.join("inside/file.mp4").exists());
+        click(cx, "undo-trash");
+        assert!(dupes(cx) == [2] && stuff.join("copy.mp4").exists());
+        assert!(app.read_with(cx, |t, _| t.trashed.is_empty()));
         app.update(cx, |t, _| t.notice = None);
         click(cx, "scan");
         assert!(app.read_with(cx, |t, _| t.cleanup == Cleanup::Found && !t.cleaning.contains(&Leftover::Trash)));
