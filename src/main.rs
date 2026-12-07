@@ -2095,6 +2095,15 @@ impl Rofiant {
             );
         }
 
+        // On a laptop, it would drain the battery.
+        if let (Some(on), None) = (o.gpu_fast, &o.battery) {
+            let flip = self.switch("gpu-fast", on, self.confirm.is_none(), cx, move |t, cx| {
+                t.work(move || optimize::set_gpu_fast(!on), cx)
+            });
+            let detail = "Can help with stutter, but uses more power and runs hotter. Lasts until you restart.";
+            out = out.child(section("Graphics")).child(card().child(row("Keep graphics at full speed", detail, flip)));
+        }
+
         out = out.child(section("Pause while gaming")).child(self.pause_card(cx));
 
         if let Some(battery) = o.battery {

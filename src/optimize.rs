@@ -7,6 +7,8 @@ pub struct State {
     pub mode: String,
     pub startup: Vec<Startup>,
     pub battery: Option<Battery>,
+    /// Whether the graphics card is kept at full speed. None if it can't be.
+    pub gpu_fast: Option<bool>,
     pub checks: Vec<Check>,
     /// Boot time as systemd words it, and what took longest.
     pub boot: String,
@@ -81,6 +83,7 @@ pub fn load() -> State {
         mode,
         startup: startup_apps(),
         battery: battery(Path::new("/sys/class/power_supply")),
+        gpu_fast: gpu_fast(&gpu_levels(Path::new("/sys/class/drm"))),
     }
 }
 
@@ -391,6 +394,27 @@ fn parse_blame(text: &str) -> Vec<(String, String)> {
         .collect()
 }
 
+/// The files that set how AMD graphics cards choose their speed.
+fn gpu_levels(drm: &Path) -> Vec<PathBuf> {
+    let cards = fs::read_dir(drm).into_iter().flatten().flatten().filter(|e| {
+        let name = e.file_name();
+        name.to_str().and_then(|n| n.strip_prefix("card")).is_some_and(|n| n.parse::<u32>().is_ok())
+    });
+    cards.map(|e| e.path().join("device/power_dpm_force_performance_level")).filter(|p| p.exists()).collect()
+}
+
+fn gpu_fast(levels: &[PathBuf]) -> Option<bool> {
+    let levels: Vec<_> = levels.iter().map(|p| fs::read_to_string(p).unwrap_or_default().trim().to_string()).collect();
+    // Anything else was set by another app, such as for overclocking.
+    let known = !levels.is_empty() && levels.iter().all(|l| l == "auto" || l == "high");
+    known.then(|| levels.iter().all(|l| l == "high"))
+}
+
+pub fn set_gpu_fast(on: bool) -> Result<(), String> {
+    let files: Vec<_> = gpu_levels(Path::new("/sys/class/drm")).iter().map(|p| p.display().to_string()).collect();
+    as_admin(&format!("echo {} | tee {}", if on { "high" } else { "auto" }, files.join(" ")))
+}
+
 /// Keeps a power mode on until this is dropped. The mode from before then comes back by itself.
 #[allow(dead_code)] // Only kept to be dropped.
 pub struct Hold(Option<ChildStdin>);
@@ -631,6 +655,25 @@ mod tests {
         assert!(parse("OnlyShowIn=KDE;\n", "Plasma:KDE").is_some());
         assert!(parse("NotShowIn=GNOME;\n", "GNOME").is_none());
         assert!(parse("TryExec=missing-rofiant-test-executable\n", "KDE").is_none());
+    }
+
+    #[test]
+    fn reads_graphics_speed() {
+        let dir = tempfile::tempdir().unwrap();
+        let put = |card: &str, level: &str| {
+            let device = dir.path().join(card).join("device");
+            fs::create_dir_all(&device).unwrap();
+            fs::write(device.join("power_dpm_force_performance_level"), level).unwrap();
+        };
+        let read = || gpu_fast(&gpu_levels(dir.path()));
+        assert_eq!(read(), None);
+        put("card1", "auto\n");
+        put("card1-DP-1", "manual\n");
+        assert_eq!(read(), Some(false));
+        put("card1", "high\n");
+        assert_eq!(read(), Some(true));
+        put("card2", "manual\n");
+        assert_eq!(read(), None, "overclocked");
     }
 
     #[test]
