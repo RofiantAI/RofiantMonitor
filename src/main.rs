@@ -334,8 +334,8 @@ struct Rofiant {
     /// What to say about a slowdown, and the seconds left to show it.
     alert: Option<(SharedString, usize)>,
     last_desktop: Option<Instant>,
-    /// Held while a game is open.
-    fastest: Option<optimize::Fastest>,
+    /// The power mode that's on for now, because of a game or the battery.
+    hold: Option<(&'static str, optimize::Hold)>,
     storage: Option<storage::State>,
     /// The folder being looked through, and what's in it once that's known.
     folder: PathBuf,
@@ -418,7 +418,7 @@ impl Rofiant {
             active: true,
             alert: None,
             last_desktop: None,
-            fastest: None,
+            hold: None,
             storage: None,
             folder: storage::home(),
             items: None,
@@ -453,7 +453,7 @@ impl Rofiant {
             self.history.pop_front();
         }
         self.procs = procs;
-        self.game_mode();
+        self.auto_power();
         // Counts down in the background too: on a tiled desktop it's often in view but not in use.
         self.alert = self.alert.take().filter(|a| a.1 > 1).map(|(text, left)| (text, left - 1));
         self.spot(cx);
@@ -468,18 +468,25 @@ impl Rofiant {
         cx.notify();
     }
 
-    fn game_mode(&mut self) {
+    /// Picks a power mode for what's going on, if the user wants that.
+    fn auto_power(&mut self) {
         // Tests must not change the developer's own power mode.
-        let wanted = self.settings.game_mode && self.has_fastest() && !cfg!(test);
-        if !wanted || !monitor::game_running(&self.procs) {
-            self.fastest = None;
-        } else if self.fastest.is_none() && !gpu::on_battery(std::path::Path::new("/sys")) {
-            self.fastest = optimize::Fastest::hold();
+        if cfg!(test) {
+            return;
+        }
+        let s = &self.settings;
+        let on_battery = gpu::on_battery(std::path::Path::new("/sys"));
+        let playing = s.game_mode && monitor::game_running(&self.procs);
+        let wanted = auto_mode(s, playing, on_battery).filter(|mode| self.has_mode(mode));
+        if self.hold.as_ref().map(|h| h.0) != wanted {
+            // Lets go of the old one first.
+            self.hold = None;
+            self.hold = wanted.and_then(|mode| Some((mode, optimize::Hold::new(mode)?)));
         }
     }
 
-    fn has_fastest(&self) -> bool {
-        self.opt.as_ref().is_some_and(|o| o.modes.iter().any(|m| m == "performance"))
+    fn has_mode(&self, mode: &str) -> bool {
+        self.opt.as_ref().is_some_and(|o| o.modes.iter().any(|m| m == mode))
     }
 
     /// Adds a slowdown to the history when one starts.
@@ -1978,22 +1985,26 @@ impl Rofiant {
                 );
             }
             let on = self.settings.game_mode;
-            let detail = if self.fastest.is_some() {
+            let detail = if self.hold.as_ref().is_some_and(|h| h.0 == "performance") {
                 "A game is open, so Fastest is on until you close it"
             } else {
-                "Switches to Fastest while a game is open, unless you're on battery"
+                "Switches to Fastest while a game is open"
             };
             let flip = self.switch("game-mode", on, self.confirm.is_none(), cx, move |t, cx| {
                 t.change(|s| s.game_mode = !on, cx);
-                t.game_mode();
+                t.auto_power();
             });
             out = out.child(section("Speed")).child(
                 card()
                     .child(row("Power mode", "Fastest uses more power and makes more heat.", seg))
-                    .when(self.has_fastest(), |d| {
+                    .when(self.has_mode("performance"), |d| {
                         d.child(row("Game mode", detail, flip).border_t_1().border_color(rgb(BORDER)))
                     }),
             );
+        }
+
+        if let Some(battery) = o.battery {
+            out = out.child(section("Laptop")).child(self.battery_card(battery, cx));
         }
 
         let mut list = card();
@@ -2037,6 +2048,48 @@ impl Rofiant {
         }
 
         out.into_any_element()
+    }
+
+    fn battery_card(&self, battery: optimize::Battery, cx: &mut Context<Self>) -> Div {
+        let tab = self.confirm.is_none();
+        let line = |d: Div| d.border_t_1().border_color(rgb(BORDER));
+        let status = match battery.status.as_str() {
+            "Charging" => "Charging",
+            "Discharging" => "Running on battery",
+            _ => "Plugged in",
+        };
+        let health = match (battery.health, battery.cycles) {
+            (Some(health), Some(1)) => format!(". Holds {health}% of what it did when new, after 1 charge."),
+            (Some(health), Some(n)) => format!(". Holds {health}% of what it did when new, after {n} charges."),
+            (Some(health), None) => format!(". Holds {health}% of what it did when new."),
+            _ => ".".into(),
+        };
+        let percent = div().flex_none().text_size(px(14.)).child(format!("{}%", battery.percent));
+        let mut out = card().child(row("Battery", format!("{status}{health}"), percent));
+        if let Some(on) = battery.limited {
+            let flip = self.switch("charge-limit", on, tab, cx, move |t, cx| {
+                let battery = battery.clone();
+                t.work(move || battery.set_limited(!on), cx)
+            });
+            out = out.child(line(row("Protect the battery", "Stops charging early, usually at 80%, so it lasts more years", flip)));
+        }
+        if self.has_mode("power-saver") {
+            let on = self.settings.save_on_battery;
+            let flip = self.switch("save-on-battery", on, tab, cx, move |t, cx| {
+                t.change(|s| s.save_on_battery = !on, cx);
+                t.auto_power();
+            });
+            out = out.child(line(row("Save power on battery", "Slower, but lasts longer. Goes back when you plug in.", flip)));
+        }
+        if self.has_mode("performance") && self.settings.game_mode {
+            let on = self.settings.game_mode_on_battery;
+            let flip = self.switch("game-mode-battery", on, tab, cx, move |t, cx| {
+                t.change(|s| s.game_mode_on_battery = !on, cx);
+                t.auto_power();
+            });
+            out = out.child(line(row("Game mode on battery", "Games run faster, but the battery drains quicker", flip)));
+        }
+        out
     }
 
     fn cleanup_card(&self, state: &storage::State, cx: &mut Context<Self>) -> Div {
@@ -3059,6 +3112,16 @@ fn switch(id: impl Into<ElementId>, on: bool, slide: f32, tab: bool) -> Stateful
         .child(div().size(px(18.)).ml(px(16. * slide)).rounded_full().bg(rgb(0xffffff)))
 }
 
+fn auto_mode(s: &Settings, playing: bool, on_battery: bool) -> Option<&'static str> {
+    if playing && (!on_battery || s.game_mode_on_battery) {
+        Some("performance")
+    } else if on_battery && s.save_on_battery {
+        Some("power-saver")
+    } else {
+        None
+    }
+}
+
 /// Full desktops are few and well known, so any other name is a window manager.
 fn is_window_manager(desktop: &str) -> bool {
     const DESKTOPS: [&str; 17] = [
@@ -3332,6 +3395,20 @@ mod tests {
     }
 
     #[test]
+    fn picks_a_power_mode() {
+        let mut s = Settings::default();
+        assert_eq!(auto_mode(&s, false, false), None);
+        assert_eq!(auto_mode(&s, true, false), Some("performance"));
+        assert_eq!(auto_mode(&s, true, true), None);
+        s.save_on_battery = true;
+        assert_eq!(auto_mode(&s, false, false), None, "plugged in");
+        assert_eq!(auto_mode(&s, true, true), Some("power-saver"));
+        s.game_mode_on_battery = true;
+        assert_eq!(auto_mode(&s, true, true), Some("performance"));
+        assert_eq!(auto_mode(&s, false, true), Some("power-saver"));
+    }
+
+    #[test]
     fn animations_start_and_finish() {
         assert_eq!(ease(Duration::ZERO, 140.), 0.);
         assert!((0.5..1.).contains(&ease(Duration::from_millis(70), 140.)));
@@ -3568,6 +3645,15 @@ mod tests {
         assert_eq!(settings::load().ignored, "Restart");
         click(cx, "ignore-0");
         assert_eq!(score(cx), 90);
+        app.update(cx, |t, cx| {
+            let opt = t.opt.as_mut().unwrap();
+            opt.battery = Some(Default::default());
+            opt.modes = vec!["power-saver".into(), "performance".into()];
+            cx.notify();
+        });
+        click(cx, "save-on-battery");
+        click(cx, "game-mode-battery");
+        assert!(app.read_with(cx, |t, _| t.settings.save_on_battery && t.settings.game_mode_on_battery));
         click(cx, "Overview");
         click(cx, "see-optimize");
         assert!(app.read_with(cx, |t, _| t.page == Page::Optimize));

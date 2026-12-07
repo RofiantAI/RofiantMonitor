@@ -6,6 +6,7 @@ pub struct State {
     pub modes: Vec<String>,
     pub mode: String,
     pub startup: Vec<Startup>,
+    pub battery: Option<Battery>,
     pub checks: Vec<Check>,
     /// Boot time as systemd words it, and what took longest.
     pub boot: String,
@@ -46,6 +47,21 @@ pub fn score(problems: &[&Check]) -> (u32, &'static str) {
     (score, word)
 }
 
+/// A laptop's battery.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Battery {
+    name: String,
+    /// Such as Charging or Discharging.
+    pub status: String,
+    pub percent: u32,
+    /// Percent of what it held when it was new.
+    pub health: Option<u32>,
+    /// How many times it's been charged.
+    pub cycles: Option<u32>,
+    /// Whether charging stops early. None if this laptop can't do that.
+    pub limited: Option<bool>,
+}
+
 #[derive(Clone)]
 pub struct Startup {
     pub name: String,
@@ -64,6 +80,7 @@ pub fn load() -> State {
         modes,
         mode,
         startup: startup_apps(),
+        battery: battery(Path::new("/sys/class/power_supply")),
     }
 }
 
@@ -187,7 +204,8 @@ fn checkup(mode: &str) -> Vec<Check> {
         add("Restart", current, if current { "Not needed." } else { "Restart to finish a system update." }, None);
     }
     if !mode.is_empty() {
-        let fast = mode != "power-saver";
+        // On battery, saving power is usually on purpose.
+        let fast = mode != "power-saver" || crate::gpu::on_battery(Path::new("/sys"));
         add("Power mode", fast, if fast { "Not holding your PC back." } else { "Save power is on, which slows your PC down." }, None);
     }
     out.sort_by_key(|c| c.good);
@@ -350,15 +368,15 @@ fn parse_blame(text: &str) -> Vec<(String, String)> {
         .collect()
 }
 
-/// Keeps the fastest power mode on until this is dropped. The mode from before then comes back by itself.
+/// Keeps a power mode on until this is dropped. The mode from before then comes back by itself.
 #[allow(dead_code)] // Only kept to be dropped.
-pub struct Fastest(Option<ChildStdin>);
+pub struct Hold(Option<ChildStdin>);
 
-impl Fastest {
-    pub fn hold() -> Option<Self> {
+impl Hold {
+    pub fn new(mode: &str) -> Option<Self> {
         // `cat` runs until its input closes, which happens even if Rofiant crashes.
         let mut child = Command::new("powerprofilesctl")
-            .args(["launch", "-p", "performance", "-i", "Rofiant", "-r", "Playing a game", "cat"])
+            .args(["launch", "-p", mode, "-i", "Rofiant", "-r", "Automatic power mode", "cat"])
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -368,6 +386,53 @@ impl Fastest {
         // Finished programs stay in the process list until they're waited for.
         std::thread::spawn(move || child.wait());
         Some(Self(input))
+    }
+}
+
+fn battery(supplies: &Path) -> Option<Battery> {
+    let text = |p: PathBuf| fs::read_to_string(p).unwrap_or_default().trim().to_string();
+    let device = fs::read_dir(supplies).ok()?.flatten().map(|e| e.path()).find(|d| {
+        // Mice and headsets have batteries too, which are marked as a device's.
+        text(d.join("type")) == "Battery" && text(d.join("scope")) != "Device" && d.join("capacity").exists()
+    })?;
+    let number = |name: &str| text(device.join(name)).parse::<u64>().ok().filter(|n| *n > 0);
+    // Laptops measure in either energy or charge.
+    let health = ["energy", "charge"].iter().find_map(|kind| {
+        Some((number(&format!("{kind}_full"))? * 100 / number(&format!("{kind}_full_design"))?).min(100) as u32)
+    });
+    let mut battery = Battery {
+        name: device.file_name()?.to_string_lossy().into_owned(),
+        status: text(device.join("status")),
+        percent: number("capacity").unwrap_or(0) as u32,
+        health,
+        cycles: number("cycle_count").map(|n| n as u32),
+        limited: None,
+    };
+    let asks = |what: &str| {
+        let answer = run("busctl", &["get-property", UPOWER, &battery.address(), UPOWER_DEVICE, what]).ok()?;
+        Some(answer.trim() == "b true")
+    };
+    if asks("ChargeThresholdSupported") == Some(true) {
+        battery.limited = asks("ChargeThresholdEnabled");
+    }
+    Some(battery)
+}
+
+const UPOWER: &str = "org.freedesktop.UPower";
+const UPOWER_DEVICE: &str = "org.freedesktop.UPower.Device";
+
+impl Battery {
+    fn address(&self) -> String {
+        let name: String = self.name.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
+        format!("/org/freedesktop/UPower/devices/battery_{name}")
+    }
+
+    /// Stops charging early, usually at about 80%, which makes batteries last more years.
+    pub fn set_limited(&self, on: bool) -> Result<(), String> {
+        let on = if on { "true" } else { "false" };
+        run("busctl", &["call", UPOWER, &self.address(), UPOWER_DEVICE, "EnableChargeThreshold", "b", on])
+            .map(drop)
+            .map_err(|e| format!("Couldn't change the charge limit: {e}"))
     }
 }
 
@@ -613,7 +678,7 @@ mod tests {
         let mode = || run("powerprofilesctl", &["get"]).unwrap().trim().to_string();
         let wait = || std::thread::sleep(std::time::Duration::from_secs(2));
         let before = mode();
-        let hold = Fastest::hold();
+        let hold = Hold::new("performance");
         wait();
         assert_eq!(mode(), "performance");
         drop(hold);
@@ -630,6 +695,33 @@ mod tests {
         assert_eq!(score(&[&bar, &disk]), (70, "Good"));
         assert_eq!(score(&[&disk, &power]), (55, "Could be better"));
         assert_eq!(score(&[&disk; 9]).0, 0);
+    }
+
+    #[test]
+    fn reads_batteries() {
+        let dir = tempfile::tempdir().unwrap();
+        let put = |path: &str, text: &str| {
+            let path = dir.path().join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
+        };
+        for (file, value) in [("type", "Battery"), ("scope", "Device"), ("capacity", "50")] {
+            put(&format!("mouse/{file}"), value);
+        }
+        assert_eq!(battery(dir.path()), None, "a mouse isn't a laptop");
+        for (file, value) in [
+            ("type", "Battery\n"),
+            ("status", "Discharging\n"),
+            ("capacity", "76\n"),
+            ("charge_full", "4100000\n"),
+            ("charge_full_design", "5000000\n"),
+            ("cycle_count", "0\n"),
+        ] {
+            put(&format!("rofiant-test/{file}"), value);
+        }
+        let found = battery(dir.path()).unwrap();
+        assert_eq!((found.percent, found.health, found.cycles), (76, Some(82), None));
+        assert_eq!(found.address(), "/org/freedesktop/UPower/devices/battery_rofiant_test");
     }
 
     #[test]

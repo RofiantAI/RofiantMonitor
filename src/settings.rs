@@ -48,6 +48,8 @@ settings! {
     notify_desktop: bool = true,
     auto_update_check: bool = true,
     game_mode: bool = true,
+    game_mode_on_battery: bool = false,
+    save_on_battery: bool = false,
     // Names of checks that don't count, separated by commas.
     ignored: String = String::new(),
 }
